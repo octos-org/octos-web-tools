@@ -111,14 +111,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_file_and_loopback_urls() {
-        assert!(check_url("file:///etc/passwd", false).await.is_err());
-        assert!(check_url("http://127.0.0.1:8080/", false).await.is_err());
-        assert!(
-            check_url("http://169.254.169.254/latest", false)
-                .await
-                .is_err()
-        );
+    async fn rejects_private_ips_and_non_http_schemes() {
+        for blocked in [
+            "file:///etc/passwd",
+            "ftp://example.com/secret",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080/",
+            "http://[::1]:8080/",
+            "http://10.0.0.1/internal",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fc00::1]/admin",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost:8080/",
+        ] {
+            assert!(
+                check_url(blocked, false).await.is_err(),
+                "expected SSRF block for {blocked}"
+            );
+        }
         assert!(check_url("http://127.0.0.1:8080/", true).await.is_ok());
+        // Non-http schemes remain blocked even when allow_private=true.
+        assert!(check_url("file:///etc/passwd", true).await.is_err());
     }
 }

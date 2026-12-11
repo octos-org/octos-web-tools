@@ -25,13 +25,21 @@ fn default_max_chars() -> usize {
 }
 
 pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
+    run_fetch_with_policy(args, allow_private, allow_private).await
+}
+
+async fn run_fetch_with_policy(
+    args: FetchArgs,
+    allow_initial_private: bool,
+    allow_redirect_private: bool,
+) -> Result<String> {
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(25))
         .user_agent(USER_AGENT)
         .build()?;
 
-    let mut current = check_url(&args.url, allow_private).await?;
+    let mut current = check_url(&args.url, allow_initial_private).await?;
     let mut hops = 0;
 
     let resp = loop {
@@ -47,7 +55,7 @@ pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| eyre::eyre!("redirect missing Location header"))?;
             let next = current.join(loc)?;
-            current = check_url(next.as_str(), allow_private).await?;
+            current = check_url(next.as_str(), allow_redirect_private).await?;
             continue;
         }
         break resp;
@@ -145,5 +153,68 @@ mod tests {
         assert!(md.contains("Title"));
         assert!(md.contains("Hello"));
         assert!(!md.contains("alert(1)"));
+    }
+
+    #[tokio::test]
+    async fn blocks_302_redirect_to_loopback_hop_by_hop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::Router;
+        use axum::response::Redirect;
+        use axum::routing::get;
+
+        let secret_hit = Arc::new(AtomicBool::new(false));
+        let secret_flag = secret_hit.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = format!("http://{addr}/secret");
+
+        let app = Router::new()
+            .route(
+                "/start",
+                get(move || {
+                    let loc = target.clone();
+                    async move { Redirect::temporary(&loc) }
+                }),
+            )
+            .route(
+                "/secret",
+                get(move || {
+                    let flag = secret_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "TOP_SECRET"
+                    }
+                }),
+            );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Allow only the initial local mock endpoint; redirect hops enforce strict SSRF (allow_private=false).
+        let err = run_fetch_with_policy(
+            FetchArgs {
+                url: format!("http://{addr}/start"),
+                max_chars: 1024,
+                raw: true,
+            },
+            true,
+            false,
+        )
+        .await
+        .expect_err("302 redirect to loopback must be blocked");
+        srv.abort();
+
+        assert!(
+            err.to_string().contains("blocked"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !secret_hit.load(Ordering::SeqCst),
+            "redirect target /secret should never be reached"
+        );
     }
 }
