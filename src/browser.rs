@@ -1,0 +1,373 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use base64::Engine;
+use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+use chromiumoxide::page::{Page, ScreenshotParams};
+use eyre::{Result, WrapErr, bail};
+use futures::StreamExt;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+
+use crate::fetch::truncate_chars;
+use crate::ssrf::check_url;
+
+const DEFAULT_SESSION: &str = "default";
+
+/// Manages a lazily launched headless Chromium instance and named tab sessions.
+pub struct BrowserManager {
+    allow_private: bool,
+    inner: Mutex<Option<BrowserRuntime>>,
+}
+
+struct BrowserRuntime {
+    browser: Browser,
+    _handler_task: tokio::task::JoinHandle<()>,
+    pages: HashMap<String, Page>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserOpenArgs {
+    pub url: String,
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    #[serde(default = "default_wait_ms")]
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserSnapshotArgs {
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    #[serde(default = "default_max_chars")]
+    pub max_chars: usize,
+    #[serde(default)]
+    pub include_screenshot: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserActArgs {
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    /// Action: click | type | press | scroll | eval | wait | back | close
+    pub action: String,
+    /// Element ref from browser_snapshot (e.g. "e3")
+    #[serde(rename = "ref")]
+    pub element_ref: Option<String>,
+    /// CSS selector (alternative to `ref`)
+    pub selector: Option<String>,
+    /// Text to type or JS script to evaluate
+    pub text: Option<String>,
+    /// Keyboard key name (e.g. "Enter", "Escape", "Tab")
+    pub key: Option<String>,
+    /// Vertical scroll pixels (positive = down, negative = up)
+    pub delta_y: Option<i64>,
+    /// Milliseconds to wait
+    pub wait_ms: Option<u64>,
+}
+
+fn default_session() -> String {
+    DEFAULT_SESSION.to_string()
+}
+
+fn default_wait_ms() -> u64 {
+    800
+}
+
+fn default_max_chars() -> usize {
+    12_000
+}
+
+pub struct SnapshotOutput {
+    pub text: String,
+    pub screenshot_png_b64: Option<String>,
+}
+
+impl BrowserManager {
+    pub fn new(allow_private: bool) -> Self {
+        Self {
+            allow_private,
+            inner: Mutex::new(None),
+        }
+    }
+
+    async fn ensure_runtime(guard: &mut Option<BrowserRuntime>) -> Result<&mut BrowserRuntime> {
+        if guard.is_none() {
+            let exe = detect_browser_executable().ok_or_else(|| {
+                eyre::eyre!("no Chrome/Chromium binary found; install chromium or set CHROME_PATH")
+            })?;
+            let user_data_dir =
+                std::env::temp_dir().join(format!("octos-web-tools-{}", std::process::id()));
+            let config = BrowserConfig::builder()
+                .chrome_executable(exe)
+                .user_data_dir(user_data_dir)
+                .arg("--headless=new")
+                .arg("--disable-gpu")
+                .arg("--no-sandbox")
+                .arg("--disable-dev-shm-usage")
+                .build()
+                .map_err(|e| eyre::eyre!("failed to configure Chromium: {e}"))?;
+
+            let (browser, mut handler) = Browser::launch(config)
+                .await
+                .wrap_err("failed to launch headless Chromium")?;
+            let handler_task = tokio::spawn(async move {
+                while let Some(ev) = handler.next().await {
+                    if ev.is_err() {
+                        break;
+                    }
+                }
+            });
+            *guard = Some(BrowserRuntime {
+                browser,
+                _handler_task: handler_task,
+                pages: HashMap::new(),
+            });
+        }
+        Ok(guard.as_mut().unwrap())
+    }
+
+    pub async fn open(&self, args: BrowserOpenArgs) -> Result<String> {
+        let url = check_url(&args.url, self.allow_private).await?;
+        let page = {
+            let mut guard = self.inner.lock().await;
+            let rt = Self::ensure_runtime(&mut guard).await?;
+            if let Some(existing) = rt.pages.get(&args.session_id) {
+                existing.clone()
+            } else {
+                let page = rt.browser.new_page("about:blank").await?;
+                rt.pages.insert(args.session_id.clone(), page.clone());
+                page
+            }
+        };
+
+        page.goto(url.as_str()).await?;
+        if args.wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(args.wait_ms.min(10_000))).await;
+        }
+        let snap = collect_snapshot(&page, 6_000, false).await?;
+        Ok(format!("Session: {}\n{}", args.session_id, snap.text))
+    }
+
+    pub async fn snapshot(&self, args: BrowserSnapshotArgs) -> Result<SnapshotOutput> {
+        let page = {
+            let guard = self.inner.lock().await;
+            let rt = guard
+                .as_ref()
+                .ok_or_else(|| eyre::eyre!("no browser running; call browser_open first"))?;
+            rt.pages.get(&args.session_id).cloned().ok_or_else(|| {
+                eyre::eyre!(
+                    "browser session '{}' not found; call browser_open first",
+                    args.session_id
+                )
+            })?
+        };
+        collect_snapshot(
+            &page,
+            args.max_chars.clamp(512, 60_000),
+            args.include_screenshot,
+        )
+        .await
+    }
+
+    pub async fn act(&self, args: BrowserActArgs) -> Result<String> {
+        let action = args.action.trim().to_ascii_lowercase();
+        if action == "close" {
+            let mut guard = self.inner.lock().await;
+            if let Some(rt) = guard.as_mut()
+                && let Some(page) = rt.pages.remove(&args.session_id)
+            {
+                let _ = page.close().await;
+            }
+            return Ok(format!("Closed browser session '{}'.", args.session_id));
+        }
+
+        let page = {
+            let guard = self.inner.lock().await;
+            let rt = guard
+                .as_ref()
+                .ok_or_else(|| eyre::eyre!("no browser running; call browser_open first"))?;
+            rt.pages.get(&args.session_id).cloned().ok_or_else(|| {
+                eyre::eyre!(
+                    "browser session '{}' not found; call browser_open first",
+                    args.session_id
+                )
+            })?
+        };
+
+        let selector = resolve_selector(args.element_ref.as_deref(), args.selector.as_deref());
+
+        let detail = match action.as_str() {
+            "click" => {
+                let sel =
+                    selector.ok_or_else(|| eyre::eyre!("click requires `ref` or `selector`"))?;
+                let el = page.find_element(&sel).await?;
+                el.click().await?;
+                format!("Clicked {sel}")
+            }
+            "type" => {
+                let sel =
+                    selector.ok_or_else(|| eyre::eyre!("type requires `ref` or `selector`"))?;
+                let text = args.text.as_deref().unwrap_or("");
+                let el = page.find_element(&sel).await?;
+                el.click().await?;
+                el.type_str(text).await?;
+                format!("Typed {} chars into {sel}", text.chars().count())
+            }
+            "press" => {
+                let key = args
+                    .key
+                    .as_deref()
+                    .ok_or_else(|| eyre::eyre!("press requires `key`"))?;
+                let js = format!(
+                    "document.activeElement && document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{ key: {}, bubbles: true }}))",
+                    serde_json::to_string(key)?
+                );
+                page.evaluate(js).await?;
+                format!("Pressed key '{key}'")
+            }
+            "scroll" => {
+                let dy = args.delta_y.unwrap_or(600);
+                page.evaluate(format!("window.scrollBy(0, {dy})")).await?;
+                format!("Scrolled by {dy}px")
+            }
+            "eval" => {
+                let script = args.text.as_deref().ok_or_else(|| {
+                    eyre::eyre!("eval requires `text` with JavaScript expression")
+                })?;
+                let val: serde_json::Value = page.evaluate(script).await?.into_value()?;
+                format!("Eval result: {}", truncate_chars(&val.to_string(), 8_000))
+            }
+            "wait" => {
+                let ms = args.wait_ms.unwrap_or(1000).min(15_000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                format!("Waited {ms}ms")
+            }
+            "back" => {
+                page.evaluate("window.history.back()").await?;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                "Navigated back".to_string()
+            }
+            other => bail!(
+                "unsupported browser_act action '{other}' (expected click|type|press|scroll|eval|wait|back|close)"
+            ),
+        };
+
+        if let Some(ms) = args.wait_ms
+            && action != "wait"
+            && ms > 0
+        {
+            tokio::time::sleep(Duration::from_millis(ms.min(5_000))).await;
+        }
+
+        let final_url = page.url().await?.unwrap_or_default();
+        let title = page.get_title().await?.unwrap_or_default();
+        Ok(format!("{detail}\nURL: {final_url}\nTitle: {title}"))
+    }
+}
+
+fn resolve_selector(element_ref: Option<&str>, selector: Option<&str>) -> Option<String> {
+    if let Some(r) = element_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("[data-octos-ref=\"{}\"]", r.replace('"', "")));
+    }
+    selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn collect_snapshot(
+    page: &Page,
+    max_chars: usize,
+    include_screenshot: bool,
+) -> Result<SnapshotOutput> {
+    let url = page.url().await?.unwrap_or_default();
+    let title = page.get_title().await?.unwrap_or_default();
+
+    // Stamp interactive elements with `data-octos-ref="e1".."e80"` and extract readable text.
+    const SNAPSHOT_JS: &str = r#"(() => {
+        const els = Array.from(document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="link"]'));
+        const items = [];
+        let idx = 0;
+        for (const el of els) {
+            if (idx >= 80) break;
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            idx += 1;
+            const ref = 'e' + idx;
+            el.setAttribute('data-octos-ref', ref);
+            const tag = el.tagName.toLowerCase();
+            const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('href') || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+            items.push(`[${ref}] <${tag}> ${label}`);
+        }
+        const text = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+        return { items, text };
+    })()"#;
+
+    let result: serde_json::Value = page.evaluate(SNAPSHOT_JS).await?.into_value()?;
+    let items: Vec<String> = result
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let body_text = result
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    let mut out = format!("URL: {url}\nTitle: {title}\n\n");
+    if !items.is_empty() {
+        out.push_str("## Interactive Elements\n");
+        for item in &items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str("## Page Text\n");
+    out.push_str(&truncate_chars(body_text, max_chars));
+
+    let screenshot_png_b64 = if include_screenshot {
+        let params = ScreenshotParams::builder()
+            .format(CaptureScreenshotFormat::Png)
+            .build();
+        let bytes = page.screenshot(params).await?;
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    } else {
+        None
+    };
+
+    Ok(SnapshotOutput {
+        text: out,
+        screenshot_png_b64,
+    })
+}
+
+pub fn detect_browser_executable() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CHROME_PATH") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
