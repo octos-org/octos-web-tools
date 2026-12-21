@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chromiumoxide::browser::Browser;
 use chrono::{DateTime, Utc};
@@ -600,6 +600,12 @@ async fn run_provider(
             })
         }
         Provider::AgentReach => {
+            if let Some(rem) = agent_reach_cooldown_remaining() {
+                return Err(format!(
+                    "AgentReach rate-limited cooldown ({}s remaining)",
+                    rem.as_secs().max(1)
+                ));
+            }
             let base = key(octos_research::AGENT_REACH_URL_ENV)?;
             let url = agent_reach_search_url(&base)?;
             let channel = agent_reach_channel
@@ -615,7 +621,15 @@ async fn run_provider(
             if let Some(token) = env_nonempty(octos_research::AGENT_REACH_API_KEY_ENV) {
                 req = req.bearer_auth(token);
             }
-            let text = send_text(req, "AgentReach").await?;
+            let text = match send_text(req, "AgentReach").await {
+                Ok(t) => t,
+                Err(err) => {
+                    if is_quota_or_rate_limit_error(&err) {
+                        set_agent_reach_cooldown(Duration::from_secs(60));
+                    }
+                    return Err(err);
+                }
+            };
             parse_agent_reach(&text, &channel)
         }
         Provider::Tavily => {
@@ -1166,6 +1180,29 @@ fn parse_keenable(text: &str) -> std::result::Result<ProviderOut, String> {
         hits,
         ..Default::default()
     })
+}
+
+fn agent_reach_cooldown() -> &'static Mutex<Option<Instant>> {
+    static COOLDOWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(None))
+}
+
+fn agent_reach_cooldown_remaining() -> Option<Duration> {
+    let mut guard = agent_reach_cooldown().lock().ok()?;
+    let until = (*guard)?;
+    let now = Instant::now();
+    if until > now {
+        Some(until - now)
+    } else {
+        *guard = None;
+        None
+    }
+}
+
+fn set_agent_reach_cooldown(duration: Duration) {
+    if let Ok(mut guard) = agent_reach_cooldown().lock() {
+        *guard = Some(Instant::now() + duration);
+    }
 }
 
 fn agent_reach_search_url(base: &str) -> std::result::Result<String, String> {

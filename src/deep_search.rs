@@ -104,11 +104,17 @@ pub struct DeepSearchCorpus {
     pub skipped_count: usize,
 }
 
+#[derive(Debug, Clone)]
+struct ExtractedLink {
+    url: String,
+    anchor: String,
+}
+
 struct ReadPage {
     final_url: String,
     text: String,
     meta: PageMeta,
-    links: Vec<String>,
+    links: Vec<ExtractedLink>,
     rendered: bool,
     fetched_at: String,
 }
@@ -291,7 +297,7 @@ pub async fn collect_corpus(
             .take(
                 max_rounds
                     .saturating_sub(1)
-                    .max(args.extra_queries.len().min(6)),
+                    .max(args.extra_queries.len().min(8)),
             )
             .collect()
     } else if depth >= 2 && !log.hits.is_empty() {
@@ -303,8 +309,13 @@ pub async fn collect_corpus(
         Vec::new()
     };
 
+    let mut topic_seed_texts: Vec<String> = vec![query.to_string()];
+    topic_seed_texts.extend(args.query_by_lang.values().cloned());
+    topic_seed_texts.extend(follow_ups.iter().cloned());
+    let topic_tokens = extract_topic_tokens(&topic_seed_texts);
+
     for fq in follow_ups {
-        for lang in &langs {
+        for lang in select_langs_for_query(&fq, &langs) {
             let round = search::search_round(
                 &opts,
                 args.search_engine.as_deref(),
@@ -391,28 +402,41 @@ pub async fn collect_corpus(
         .collect();
     read_into(&reader, &opts, to_read, &mut st).await;
 
-    // Reference chasing (depth >= 2): links cited by >= 2 read pages.
+    // Reference chasing (depth >= 2): topic-relevant links cited by >= 2 read pages.
     if depth >= 2 {
-        let mut link_counts: HashMap<String, u32> = HashMap::new();
+        let mut link_counts: HashMap<String, (u32, String)> = HashMap::new();
         for s in &st.sources {
             for link in &s.page.links {
-                if let Some(norm) = normalize_url(link)
+                if let Some(norm) = normalize_url(&link.url)
                     && !seen_urls.contains(&norm)
                 {
-                    *link_counts.entry(link.clone()).or_insert(0) += 1;
+                    let entry = link_counts
+                        .entry(link.url.clone())
+                        .or_insert_with(|| (0, link.anchor.clone()));
+                    entry.0 += 1;
+                    if entry.1.is_empty() && !link.anchor.is_empty() {
+                        entry.1.clone_from(&link.anchor);
+                    }
                 }
             }
         }
         let chase_limit = if depth == 2 { 5 } else { 10 };
-        let mut ranked: Vec<(String, u32)> = link_counts.into_iter().collect();
+        let mut ranked: Vec<(String, u32, String)> = link_counts
+            .into_iter()
+            .map(|(u, (c, a))| (u, c, a))
+            .collect();
         ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         let chase_urls: Vec<String> = ranked
             .into_iter()
-            .filter(|(u, c)| {
-                *c >= 2 && !is_non_content_url(u) && opts.filters.check_domain(u).is_ok()
+            .filter(|(u, c, anchor)| {
+                *c >= 2
+                    && !is_non_content_url(u)
+                    && !is_portal_crawl_host(u)
+                    && link_matches_topic(u, anchor, &topic_tokens)
+                    && opts.filters.check_domain(u).is_ok()
             })
             .take(chase_limit)
-            .map(|(u, _)| u)
+            .map(|(u, _, _)| u)
             .collect();
         if !chase_urls.is_empty() {
             for u in &chase_urls {
@@ -428,11 +452,15 @@ pub async fn collect_corpus(
         }
     }
 
-    // Site crawl on top domains (depth >= 2).
+    // Site crawl on topic-relevant non-portal domains (depth >= 2).
     if depth >= 2 {
         let mut domain_links: HashMap<String, Vec<String>> = HashMap::new();
         for s in &st.sources {
-            let internal = same_origin_links(&s.page.final_url, &s.page.links, &seen_urls);
+            if is_portal_crawl_host(&s.page.final_url) {
+                continue;
+            }
+            let internal =
+                same_origin_links(&s.page.final_url, &s.page.links, &seen_urls, &topic_tokens);
             if internal.is_empty() {
                 continue;
             }
@@ -445,8 +473,8 @@ pub async fn collect_corpus(
             let mut dedup = HashSet::new();
             links.retain(|l| normalize_url(l).is_some_and(|n| dedup.insert(n)));
         }
-        let crawl_domains = if depth == 2 { 3 } else { 5 };
-        let pages_per_domain = if depth == 2 { 3 } else { 5 };
+        let crawl_domains = if depth == 2 { 3 } else { 4 };
+        let pages_per_domain = if depth == 2 { 3 } else { 4 };
         let mut ranked_domains: Vec<(String, Vec<String>)> = domain_links.into_iter().collect();
         ranked_domains.sort_by_key(|entry| std::cmp::Reverse(entry.1.len()));
         let to_crawl: Vec<String> = ranked_domains
@@ -838,7 +866,7 @@ fn headline_meta_line(hit: &SearchHit) -> String {
     format!("_{}_", parts.join(" · "))
 }
 
-fn extract_links_from_html(html: &str, base_url: &str) -> Vec<String> {
+fn extract_links_from_html(html: &str, base_url: &str) -> Vec<ExtractedLink> {
     let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
@@ -855,16 +883,28 @@ fn extract_links_from_html(html: &str, base_url: &str) -> Vec<String> {
         if let Ok(resolved) = base.join(href.trim())
             && matches!(resolved.scheme(), "http" | "https")
         {
-            let s = resolved.to_string();
-            if seen.insert(s.clone()) {
-                out.push(s);
+            let url = resolved.to_string();
+            if seen.insert(url.clone()) {
+                let anchor = el
+                    .text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(ExtractedLink { url, anchor });
             }
         }
     }
     out
 }
 
-fn same_origin_links(page_url: &str, links: &[String], seen: &HashSet<String>) -> Vec<String> {
+fn same_origin_links(
+    page_url: &str,
+    links: &[ExtractedLink],
+    seen: &HashSet<String>,
+    topic_tokens: &[String],
+) -> Vec<String> {
     let Ok(base) = Url::parse(page_url) else {
         return Vec::new();
     };
@@ -872,16 +912,50 @@ fn same_origin_links(page_url: &str, links: &[String], seen: &HashSet<String>) -
     links
         .iter()
         .filter(|l| {
-            let Ok(u) = Url::parse(l) else {
+            let Ok(u) = Url::parse(&l.url) else {
                 return false;
             };
             u.origin().ascii_serialization() == origin
-                && !is_non_content_url(l)
-                && !octos_research::urls::is_account_link(l)
-                && normalize_url(l).is_some_and(|n| !seen.contains(&n))
+                && !is_non_content_url(&l.url)
+                && !octos_research::urls::is_account_link(&l.url)
+                && link_matches_topic(&l.url, &l.anchor, topic_tokens)
+                && normalize_url(&l.url).is_some_and(|n| !seen.contains(&n))
         })
-        .cloned()
+        .map(|l| l.url.clone())
         .collect()
+}
+
+fn is_portal_crawl_host(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = u.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    const PORTAL_SUFFIXES: &[&str] = &[
+        "wikipedia.org",
+        "wikimedia.org",
+        "wiktionary.org",
+        "yahoo.com",
+        "cnn.com",
+        "stockanalysis.com",
+        "marketwatch.com",
+        "barrons.com",
+        "google.com",
+        "baidu.com",
+        "zhihu.com",
+        "youtube.com",
+        "reddit.com",
+        "x.com",
+        "twitter.com",
+        "facebook.com",
+        "linkedin.com",
+        "instagram.com",
+        "sec.gov",
+    ];
+    PORTAL_SUFFIXES
+        .iter()
+        .any(|suf| host == *suf || host.ends_with(&format!(".{suf}")))
 }
 
 fn is_non_content_url(raw: &str) -> bool {
@@ -892,6 +966,12 @@ fn is_non_content_url(raw: &str) -> bool {
     ];
     if EXTENSIONS.iter().any(|e| lower.ends_with(e)) {
         return true;
+    }
+    if let Ok(u) = Url::parse(raw) {
+        let p = u.path().trim_matches('/');
+        if p.is_empty() {
+            return true;
+        }
     }
     const PATHS: &[&str] = &[
         "/login",
@@ -905,8 +985,120 @@ fn is_non_content_url(raw: &str) -> bool {
         "/about",
         "/advertise",
         "/subscribe",
+        "/help",
+        "/pricing",
+        "/watchlist",
+        "/screener",
+        "/portfolios",
+        "/careers",
+        "/jobs",
+        "/legal",
+        "/support",
+        "/faq",
+        "/search",
+        "/wiki/wikipedia:",
+        "/wiki/portal:",
+        "/wiki/special:",
+        "/wiki/help:",
+        "/wiki/category:",
+        "/wiki/talk:",
+        "/wiki/file:",
+        "/wiki/template:",
+        "/wiki/main_page",
+        "wikipedia:%",
+        "portal:%",
+        "%e9%a6%96%e9%a1%b5",
+        "%e5%88%86%e9%a1%9e",
+        "%e7%89%b9%e8%89%b2",
+        "%e6%96%b0%e8%81%9e%e5%8b%95%e6%85%8b",
     ];
     PATHS.iter().any(|p| lower.contains(p))
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+fn is_cjk_lang(lang: &str) -> bool {
+    let p = octos_research::lang::primary(lang);
+    matches!(p.as_str(), "zh" | "ja" | "ko")
+}
+
+/// Pair each follow-up query with the matching script language(s) instead of firing
+/// English queries under `zh-CN` and Chinese queries under `en`.
+fn select_langs_for_query(query: &str, langs: &[Option<String>]) -> Vec<Option<String>> {
+    if langs.len() <= 1 {
+        return langs.to_vec();
+    }
+    let q_cjk = has_cjk(query);
+    let matched: Vec<Option<String>> = langs
+        .iter()
+        .filter(|l| match l.as_deref() {
+            Some(tag) => is_cjk_lang(tag) == q_cjk,
+            None => !q_cjk,
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        vec![langs[0].clone()]
+    } else {
+        matched
+    }
+}
+
+fn extract_topic_tokens(queries: &[String]) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "into", "about", "over", "under",
+        "between", "analysis", "report", "data", "overview", "guide", "review", "study", "how",
+        "what", "why", "who", "are", "its", "their", "all", "new", "top", "2024", "2025", "2026",
+        "2027", "2028", "2030", "研究", "分析", "报告", "全面", "深度", "介绍", "情况",
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for q in queries {
+        // ASCII words length >= 3
+        for raw in q.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let w = raw.to_ascii_lowercase();
+            if w.len() >= 3 && !STOP.contains(&w.as_str()) && seen.insert(w.clone()) {
+                out.push(w);
+            }
+        }
+        // CJK contiguous runs -> 2-char grams (first few per run)
+        let mut run = Vec::new();
+        for ch in q.chars().chain(std::iter::once(' ')) {
+            if matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF) {
+                run.push(ch);
+            } else {
+                if run.len() >= 2 {
+                    for win in run.windows(2) {
+                        let gram: String = win.iter().collect();
+                        if !STOP.contains(&gram.as_str()) && seen.insert(gram.clone()) {
+                            out.push(gram);
+                        }
+                    }
+                }
+                run.clear();
+            }
+        }
+    }
+    out
+}
+
+fn link_matches_topic(url: &str, anchor: &str, topic_tokens: &[String]) -> bool {
+    if topic_tokens.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {}",
+        url.to_ascii_lowercase(),
+        anchor.to_ascii_lowercase()
+    );
+    topic_tokens.iter().any(|tok| hay.contains(tok.as_str()))
 }
 
 /// Heuristic follow-up query generator when `depth >= 2` and no LLM-generated `extra_queries` were passed.
@@ -949,15 +1141,47 @@ mod tests {
         assert!(qs.len() >= 3);
         assert!(is_non_content_url("https://example.com/logo.png"));
         assert!(is_non_content_url("https://example.com/privacy-policy"));
+        assert!(is_non_content_url("https://finance.yahoo.com/"));
+        assert!(is_non_content_url(
+            "https://en.wikipedia.org/wiki/Portal:Current_events"
+        ));
+        assert!(is_portal_crawl_host("https://en.wikipedia.org/wiki/ASML"));
+        assert!(is_portal_crawl_host("https://finance.yahoo.com/quote/ASML"));
+        assert!(!is_portal_crawl_host(
+            "https://www.asml.com/en/technology/euv"
+        ));
         assert!(!is_non_content_url("https://example.com/blog/rust-2026"));
+
+        let tokens = extract_topic_tokens(&["ASML 光刻机供应链 PCB 双工件台".to_string()]);
+        assert!(link_matches_topic(
+            "https://www.asml.com/en/products/euv",
+            "ASML wafer stage",
+            &tokens
+        ));
+        assert!(!link_matches_topic(
+            "https://en.wikipedia.org/wiki/Fredonian_Rebellion",
+            "Fredonian Rebellion",
+            &tokens
+        ));
+
+        let langs = vec![Some("zh-CN".to_string()), Some("en".to_string())];
+        assert_eq!(
+            select_langs_for_query("ASML PCB suppliers", &langs),
+            vec![Some("en".to_string())]
+        );
+        assert_eq!(
+            select_langs_for_query("ASML 蔡司 供应链", &langs),
+            vec![Some("zh-CN".to_string())]
+        );
     }
 
     #[test]
     fn extracts_relative_and_absolute_links() {
         let html = r#"<html><body><a href="/docs/a">A</a><a href="https://other.com/b">B</a><a href="mailto:x@y">M</a></body></html>"#;
         let links = extract_links_from_html(html, "https://example.com/root/");
+        let urls: Vec<String> = links.into_iter().map(|l| l.url).collect();
         assert_eq!(
-            links,
+            urls,
             vec![
                 "https://example.com/docs/a".to_string(),
                 "https://other.com/b".to_string()

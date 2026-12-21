@@ -39,9 +39,9 @@ const REDUCE_PROMPT_CHAR_BUDGET: usize = 140_000;
 const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
 
-const PLAN_MAX_OUTPUT_TOKENS: u32 = 1_024;
+const PLAN_MAX_OUTPUT_TOKENS: u32 = 1_536;
 const MAP_MAX_OUTPUT_TOKENS: u32 = 4_096;
-const REDUCE_MAX_OUTPUT_TOKENS: u32 = 6_144;
+const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 const DIRECT_SYNTHESIS_MAX_SOURCES: usize = 12;
 const DIRECT_SYNTHESIS_PER_SOURCE_CHARS: usize = 6_000;
@@ -49,40 +49,46 @@ const DIRECT_SYNTHESIS_TOTAL_CHARS: usize = 44_000;
 
 const PLANNER_SYSTEM_PROMPT: &str = "\
 You are a research query planner. Decompose a user's research question into complementary, \
-non-overlapping search queries that cover distinct angles (data/metrics, primary sources, \
-technical details, counterarguments/limitations). \
+non-overlapping search queries that cover EVERY sub-topic, component, and financial/technical \
+dimension explicitly requested in the question (data/metrics, primary filings, specific \
+subsystems/suppliers, ownership/pricing/margins, limitations). \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"angles\": [\"query 1\", \"query 2\", \"query 3\"], \"query_by_lang\": {}}";
 
 const MAPPER_SYSTEM_PROMPT: &str = "\
 You are a research analyst extracting structured evidence from a batch of numbered web sources. \
 Rules:\n\
-(1) Keep ALL specific numbers, percentages, dates, names, versions, and direct quotes.\n\
+(1) Keep ALL specific numbers, percentages, dates, company/supplier names, component/subsystem \
+roles, equity stakes, pricing/ASP, margins, and direct quotes.\n\
 (2) Preserve each source's exact `[N]` citation number on every extracted fact.\n\
-(3) Organize findings by topic/theme and flag contradictions across sources.\n\
+(3) Organize findings by topic/theme and flag contradictions across sources; briefly dismiss any \
+off-topic/rate-limited pages in one line.\n\
 (4) Use only the provided sources; add nothing from memory.\n\
-(5) Write concisely in the language of the research question.\n\
-(6) Keep each batch extraction dense and concise (under ~500 words of tight bullets); omit boilerplate and filler.";
+(5) Write in the language of the research question.\n\
+(6) Keep each batch extraction dense and high-signal (tight structured bullets/mini-tables); \
+omit boilerplate and filler.";
 
 const SYNTHESIS_SYSTEM_PROMPT: &str = "\
-You are a research analyst. You write grounded, cited answers using only the numbered source \
-material provided. Rules:\n\
+You are a senior research analyst. You write thorough, grounded, cited reports using only the \
+numbered source material provided. Rules:\n\
 (1) Every sentence that states a fact, figure, date, quote, cause or consequence MUST end with \
 one or more `[N]` citations to the sources that support it. If no source supports a sentence, \
 do not write it.\n\
 (2) Write about the topic, not about the sources. The only place for coverage gaps is the final \
 Gaps line.\n\
 (3) Use only the provided material; add nothing from memory.\n\
-(4) Use multiple clear paragraphs and markdown tables where comparisons help.\n\
+(4) Scale depth to the corpus: for comprehensive multi-batch research, organize `## Synthesis` \
+into clear `###` subsections (never extra `##` headings) with detailed markdown comparison tables \
+covering every dimension asked in the question.\n\
 (5) When sources disagree, say so and cite each side.\n\
 (6) Write in the language of the question.\n\
-(7) Finish every sentence. Output exactly three sections, in this order:\n\n\
+(7) Finish every sentence. Output exactly three top-level `##` sections, in this order:\n\n\
 ## Headline\n\
 <one-line answer, no citations>\n\n\
 ## Confidence\n\
 <a number from 0.0 to 1.0 reflecting source agreement and depth>\n\n\
 ## Synthesis\n\
-<2-6 paragraphs of cited prose>\n\
+<structured cited prose with ### subsections and markdown tables>\n\
 Gaps: <one line naming what the sources do not cover, or \"none\"; keep the English word \
 \"Gaps:\" whatever the language>";
 
@@ -924,9 +930,9 @@ fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
                 langs.join(", ")
             ));
         }
-        let target_angles = if params.depth >= 3 { 4 } else { 3 };
+        let target_angles = if params.depth >= 3 { 6 } else { 3 };
         prompt.push_str(&format!(
-            "Generate {target_angles} distinct, concrete search queries in `angles`."
+            "Generate {target_angles} distinct, concrete search queries in `angles` covering every sub-topic and component named in the question."
         ));
     }
     json!({
@@ -1370,7 +1376,7 @@ fn parse_plan_output(raw: &str, original_query: &str) -> (Vec<String>, BTreeMap<
             .filter_map(Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .take(5)
+            .take(8)
             .collect();
         let qbl: BTreeMap<String, String> = v["query_by_lang"]
             .as_object()
@@ -1425,7 +1431,9 @@ fn parse_synthesis_response(text: &str) -> (String, String, Option<f64>) {
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("##") {
+        if !trimmed.starts_with("###")
+            && let Some(rest) = trimmed.strip_prefix("##")
+        {
             cur = match rest.trim().to_ascii_lowercase().as_str() {
                 "headline" => Sec::Headline,
                 "confidence" => Sec::Confidence,
@@ -1522,10 +1530,11 @@ mod tests {
         assert_eq!(angles, vec!["a1", "a2"]);
         assert_eq!(qbl.get("zh").map(String::as_str), Some("测试"));
 
-        let reply = "## Headline\nFast adoption.\n\n## Confidence\n0.85\n\n## Synthesis\nGrowth rose 40% [1]. Adoption accelerated [2][3].\nGaps: none\n";
+        let reply = "## Headline\nFast adoption.\n\n## Confidence\n0.85\n\n## Synthesis\n### Overview\nGrowth rose 40% [1]. Adoption accelerated [2][3].\nGaps: none\n";
         let (syn, head, conf) = parse_synthesis_response(reply);
         assert_eq!(head, "Fast adoption.");
         assert_eq!(conf, Some(0.85));
+        assert!(syn.contains("### Overview"));
         assert!(truncation_reason(reply, &syn).is_none());
         let cited = extract_cited_indexes(&syn);
         assert!(cited.contains(&1) && cited.contains(&2) && cited.contains(&3));
