@@ -348,8 +348,8 @@ pub(crate) fn parse_retry_after(
     Some(d.min(cap))
 }
 
-/// Read a response body up to `cap` bytes (lossy UTF-8).
-pub async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<String, String> {
+/// Read a response body up to `cap` raw bytes.
+pub async fn read_capped_bytes(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         match resp.chunk().await {
@@ -364,7 +364,14 @@ pub async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Stri
             Err(e) => return Err(format!("read body failed: {e}")),
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
+}
+
+/// Read a response body up to `cap` bytes (lossy UTF-8).
+pub async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<String, String> {
+    read_capped_bytes(resp, cap)
+        .await
+        .map(|buf| String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

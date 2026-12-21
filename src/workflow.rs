@@ -25,7 +25,7 @@ static WF_SEQ: AtomicU64 = AtomicU64::new(1);
 const WF_ROOT: &str = ".octos/research-wf";
 const MODE_PACKED: &str = "packed";
 const MODE_AGENTIC: &str = "agentic";
-const DEFAULT_MAX_ROUNDS: u32 = 16;
+const DEFAULT_MAX_ROUNDS: u32 = 20;
 const DEFAULT_MAX_CALLS_PER_TURN: u32 = 24;
 
 /// Per-source & per-batch limits sized consistently across partitioning and
@@ -40,8 +40,22 @@ const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
 
 const PLAN_MAX_OUTPUT_TOKENS: u32 = 4_096;
+const GAP_CHECK_MAX_OUTPUT_TOKENS: u32 = 1_536;
 const MAP_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
+const GAP_FOLLOW_UP_MAX_PAGES: usize = 20;
+
+const GAP_CHECK_SYSTEM_PROMPT: &str = "\
+You are a research gap analyst auditing first-round extracted findings against a user's research \
+question. Identify ONLY concrete missing facts, quantitative metrics, primary filings, \
+ownership/M&A history, specific product/supplier relationships, or truncated/disputed claims \
+that are NOT yet verified in the extracted findings. \
+Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
+{\"gaps\": [\"missing item 1\"], \"follow_up_queries\": [\"targeted query 1\", \"targeted query 2\"]}\n\
+Rules: emit at most 4 high-precision, non-overlapping follow-up search queries (prefer native \
+English or local-language primary-source terms when researching international companies, e.g. \
+annual report PDF, acquisition offer, financial results). If coverage is already complete, \
+return {\"gaps\": [], \"follow_up_queries\": []}.";
 
 const DIRECT_SYNTHESIS_MAX_SOURCES: usize = 12;
 const DIRECT_SYNTHESIS_PER_SOURCE_CHARS: usize = 6_000;
@@ -213,6 +227,7 @@ enum Phase {
     Plan,
     ResearchWorkers,
     Map,
+    GapCheck,
     Reduce,
     Done,
     Blocked,
@@ -266,6 +281,10 @@ struct WorkflowState {
     corpus: Option<DeepSearchCorpus>,
     #[serde(default)]
     batches: Vec<BatchSpec>,
+    #[serde(default)]
+    gap_check_done: bool,
+    #[serde(default)]
+    gap_output_path: Option<String>,
     #[serde(default)]
     reduce_attempt: u32,
     #[serde(default)]
@@ -486,6 +505,8 @@ async fn prepare(
         workers: Vec::new(),
         corpus: None,
         batches: Vec::new(),
+        gap_check_done: false,
+        gap_output_path: None,
         reduce_attempt: 0,
         reduce_output_path: None,
         draft: None,
@@ -581,6 +602,8 @@ fn prepare_synthesize(
         workers: Vec::new(),
         corpus: Some(corpus),
         batches: Vec::new(),
+        gap_check_done: true,
+        gap_output_path: None,
         reduce_attempt: 0,
         reduce_output_path: None,
         draft: None,
@@ -667,6 +690,21 @@ async fn next(
                 "summary": state_summary(&state)
             }))
         }
+        Phase::GapCheck => {
+            let out_path = state
+                .gap_output_path
+                .clone()
+                .unwrap_or_else(|| format!("{WF_ROOT}/{workflow_id}/gap_check.json"));
+            state.gap_output_path = Some(out_path.clone());
+            save_state(workspace_root, &state)?;
+            let job = build_gap_check_job(workspace_root, &state, &out_path);
+            Ok(json!({
+                "done": false,
+                "blocked": false,
+                "jobs": [job],
+                "summary": state_summary(&state)
+            }))
+        }
         Phase::Reduce => {
             let attempt = state.reduce_attempt.max(1);
             let out_path = format!("{WF_ROOT}/{workflow_id}/synthesis_attempt_{attempt}.md");
@@ -725,8 +763,75 @@ async fn advance_state(
                     workspace::resolve_existing_file(workspace_root, &b.output_path).is_ok()
                 });
             if all_done {
-                state.phase = Phase::Reduce;
-                state.reduce_attempt = 1;
+                if should_run_gap_check(state) {
+                    state.gap_output_path =
+                        Some(format!("{WF_ROOT}/{}/gap_check.json", state.workflow_id));
+                    state.phase = Phase::GapCheck;
+                } else {
+                    state.phase = Phase::Reduce;
+                    state.reduce_attempt = 1;
+                }
+            }
+        }
+        Phase::GapCheck => {
+            if let Some(rel) = state.gap_output_path.clone()
+                && let Ok(full) = workspace::resolve_existing_file(workspace_root, &rel)
+                && let Ok(raw) = std::fs::read_to_string(full)
+                && !raw.trim().is_empty()
+            {
+                let already_used: Vec<String> = state
+                    .corpus
+                    .as_ref()
+                    .map(|c| c.queries_used.clone())
+                    .unwrap_or_default();
+                let (gaps, follow_ups) = parse_gap_check_output(&raw, &already_used);
+                state.gap_check_done = true;
+
+                if !gaps.is_empty() {
+                    state.diagnostics.push(format!(
+                        "Gap-check identified {} gap(s) and scheduled {} follow-up query(s).",
+                        gaps.len(),
+                        follow_ups.len()
+                    ));
+                }
+
+                let mut added_range_start = None;
+                if !follow_ups.is_empty()
+                    && let Some(params) = state.search_params.clone()
+                    && let Some(corpus) = state.corpus.as_mut()
+                {
+                    let ds_args = build_deep_search_args(&state.query, &params, Vec::new());
+                    let prev_len = corpus.sources.len();
+                    let added = deep_search::append_follow_up_corpus(
+                        workspace_root,
+                        corpus,
+                        &ds_args,
+                        &follow_ups,
+                        GAP_FOLLOW_UP_MAX_PAGES,
+                        allow_private,
+                    )
+                    .await?;
+                    if added > 0 {
+                        state.diagnostics.push(format!(
+                            "Round-2 gap-check fetched {added} additional source(s) (total {}).",
+                            corpus.sources.len()
+                        ));
+                        added_range_start = Some(prev_len);
+                    }
+                }
+
+                if let Some(start_idx) = added_range_start {
+                    if state.batches.is_empty() {
+                        // Round 1 had skipped Map (small corpus); now re-partition full corpus.
+                        partition_corpus_for_synthesis(state);
+                    } else {
+                        append_map_batches_for_range(state, start_idx);
+                        state.phase = Phase::Map;
+                    }
+                } else {
+                    state.phase = Phase::Reduce;
+                    state.reduce_attempt = 1;
+                }
             }
         }
         Phase::Reduce => {
@@ -794,6 +899,40 @@ fn setup_agentic_workers(state: &mut WorkflowState) {
     state.phase = Phase::ResearchWorkers;
 }
 
+fn build_deep_search_args(
+    query: &str,
+    params: &SavedSearchParams,
+    extra_queries: Vec<String>,
+) -> DeepSearchArgs {
+    DeepSearchArgs {
+        query: query.to_string(),
+        depth: params.depth,
+        max_results: params.max_results,
+        max_chars_per_page: params.max_chars_per_page,
+        output: Some("index".to_string()),
+        lang: params.lang.clone(),
+        query_by_lang: params.query_by_lang.clone(),
+        region: params.region.clone(),
+        since: params.since.clone(),
+        category: params.category.clone(),
+        max_per_domain: params.max_per_domain,
+        domains_allow: params.domains_allow.clone(),
+        domains_deny: params.domains_deny.clone(),
+        render: params.render.clone(),
+        search_engine: params.search_engine.clone(),
+        objective: params.objective.clone(),
+        extra_queries,
+        output_dir: params.output_dir.clone(),
+    }
+}
+
+fn should_run_gap_check(state: &WorkflowState) -> bool {
+    state.workflow == "deep_research"
+        && state.mode == MODE_PACKED
+        && !state.gap_check_done
+        && state.search_params.as_ref().is_some_and(|p| p.depth >= 2)
+}
+
 async fn collect_and_partition(
     workspace_root: &Path,
     state: &mut WorkflowState,
@@ -803,26 +942,7 @@ async fn collect_and_partition(
         .search_params
         .clone()
         .ok_or_else(|| eyre!("missing search parameters"))?;
-    let ds_args = DeepSearchArgs {
-        query: state.query.clone(),
-        depth: params.depth,
-        max_results: params.max_results,
-        max_chars_per_page: params.max_chars_per_page,
-        output: Some("index".to_string()),
-        lang: params.lang,
-        query_by_lang: params.query_by_lang,
-        region: params.region,
-        since: params.since,
-        category: params.category,
-        max_per_domain: params.max_per_domain,
-        domains_allow: params.domains_allow,
-        domains_deny: params.domains_deny,
-        render: params.render,
-        search_engine: params.search_engine,
-        objective: params.objective,
-        extra_queries: state.angles.clone(),
-        output_dir: params.output_dir,
-    };
+    let ds_args = build_deep_search_args(&state.query, &params, state.angles.clone());
 
     let corpus = deep_search::collect_corpus(workspace_root, &ds_args, allow_private).await?;
     if corpus.sources.is_empty() {
@@ -863,8 +983,13 @@ fn partition_corpus_for_synthesis(state: &mut WorkflowState) {
         && total_chars <= DIRECT_SYNTHESIS_TOTAL_CHARS
     {
         state.batches.clear();
-        state.phase = Phase::Reduce;
-        state.reduce_attempt = 1;
+        if should_run_gap_check(state) {
+            state.gap_output_path = Some(format!("{WF_ROOT}/{}/gap_check.json", state.workflow_id));
+            state.phase = Phase::GapCheck;
+        } else {
+            state.phase = Phase::Reduce;
+            state.reduce_attempt = 1;
+        }
         return;
     }
 
@@ -901,8 +1026,13 @@ fn partition_corpus_for_synthesis(state: &mut WorkflowState) {
 
     if batches.len() <= 1 {
         state.batches.clear();
-        state.phase = Phase::Reduce;
-        state.reduce_attempt = 1;
+        if should_run_gap_check(state) {
+            state.gap_output_path = Some(format!("{WF_ROOT}/{}/gap_check.json", state.workflow_id));
+            state.phase = Phase::GapCheck;
+        } else {
+            state.phase = Phase::Reduce;
+            state.reduce_attempt = 1;
+        }
     } else {
         state.batches = batches
             .into_iter()
@@ -915,6 +1045,105 @@ fn partition_corpus_for_synthesis(state: &mut WorkflowState) {
             .collect();
         state.phase = Phase::Map;
     }
+}
+
+/// Append map batches strictly for newly added sources (`start_idx..corpus.sources.len()`),
+/// keeping all existing Round-1 `batch_01..batch_k.md` files untouched.
+fn append_map_batches_for_range(state: &mut WorkflowState, start_idx: usize) {
+    let Some(corpus) = &state.corpus else {
+        return;
+    };
+    let mut current: Vec<usize> = Vec::new();
+    let mut cur_chars = 0usize;
+    let mut cur_bytes = 0usize;
+    let mut new_batches: Vec<Vec<usize>> = Vec::new();
+
+    for i in start_idx..corpus.sources.len() {
+        let src = &corpus.sources[i];
+        let clipped =
+            octos_research::text::truncate_chars(&src.full_text, MAP_PER_SOURCE_CHAR_LIMIT, "");
+        let c = clipped.chars().count();
+        let b = clipped.len();
+        if !current.is_empty()
+            && (cur_chars + c > MAP_BATCH_CHAR_LIMIT || cur_bytes + b > MAP_BATCH_BYTE_LIMIT)
+        {
+            new_batches.push(std::mem::take(&mut current));
+            cur_chars = 0;
+            cur_bytes = 0;
+        }
+        current.push(i);
+        cur_chars += c;
+        cur_bytes += b;
+    }
+    if !current.is_empty() {
+        new_batches.push(current);
+    }
+
+    let next_num = state.batches.len() + 1;
+    for (offset, idxs) in new_batches.into_iter().enumerate() {
+        let num = next_num + offset;
+        state.batches.push(BatchSpec {
+            id: format!("batch-{num:02}"),
+            source_indices: idxs,
+            output_path: format!("{WF_ROOT}/{}/batch_{num:02}.md", state.workflow_id),
+        });
+    }
+}
+
+fn build_gap_check_job(workspace_root: &Path, state: &WorkflowState, out_path: &str) -> Value {
+    let mut prompt = format!("Research question: {}\n", state.query);
+    if let Some(focus) = &state.focus {
+        prompt.push_str(&format!("Focus: {focus}\n"));
+    }
+    if let Some(corpus) = &state.corpus {
+        if !corpus.queries_used.is_empty() {
+            prompt.push_str(&format!(
+                "Queries already searched:\n- {}\n\n",
+                corpus.queries_used.join("\n- ")
+            ));
+        }
+    }
+
+    if !state.batches.is_empty() {
+        let per_batch = (40_000 / state.batches.len().max(1)).min(10_000);
+        prompt.push_str("Extracted findings from Round 1:\n\n");
+        for (i, b) in state.batches.iter().enumerate() {
+            if let Ok(full) = workspace::resolve_existing_file(workspace_root, &b.output_path)
+                && let Ok(text) = std::fs::read_to_string(full)
+            {
+                let trimmed =
+                    octos_research::text::truncate_chars(&text, per_batch, "\n... (truncated)");
+                prompt.push_str(&format!("### Batch {}\n{trimmed}\n\n", i + 1));
+            }
+        }
+    } else if let Some(corpus) = &state.corpus {
+        prompt.push_str("Sources gathered in Round 1:\n\n");
+        for src in corpus.sources.iter().take(12) {
+            let trimmed =
+                octos_research::text::truncate_chars(&src.preview, 2_000, "\n... (truncated)");
+            prompt.push_str(&format!("[{}] {}\n{trimmed}\n\n", src.index, src.url));
+        }
+    }
+
+    prompt.push_str(
+        "Identify concrete missing facts/dimensions/filings and output up to 4 targeted follow-up search queries as JSON.",
+    );
+
+    json!({
+        "item": "gap_check",
+        "phase": "gap_check",
+        "role": "gap_checker",
+        "identity": format!("session:{}-gap-checker", state.workflow_id),
+        "prompt": prompt,
+        "system_instructions": GAP_CHECK_SYSTEM_PROMPT,
+        "allowed_tools": [],
+        "max_model_calls": 1,
+        "fresh_session": true,
+        "effort": "off",
+        "max_output_tokens": GAP_CHECK_MAX_OUTPUT_TOKENS,
+        "output_path": out_path,
+        "state_key": "gap_check:v1"
+    })
 }
 
 fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
@@ -1361,6 +1590,47 @@ fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
     None
 }
 
+fn parse_gap_check_output(raw: &str, already_used: &[String]) -> (Vec<String>, Vec<String>) {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let Ok(v) = serde_json::from_str::<Value>(cleaned) else {
+        return (Vec::new(), Vec::new());
+    };
+    let gaps: Vec<String> = v["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    let mut seen: HashSet<String> = already_used
+        .iter()
+        .map(|q| q.split('[').next().unwrap_or(q).trim().to_ascii_lowercase())
+        .collect();
+    let mut queries = Vec::new();
+    for q in v["follow_up_queries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let trimmed = q.trim();
+        if trimmed.len() >= 3 && seen.insert(trimmed.to_ascii_lowercase()) {
+            queries.push(trimmed.to_string());
+            if queries.len() >= 4 {
+                break;
+            }
+        }
+    }
+    (gaps, queries)
+}
+
 fn parse_plan_output(raw: &str, original_query: &str) -> (Vec<String>, BTreeMap<String, String>) {
     let cleaned = raw
         .trim()
@@ -1771,5 +2041,133 @@ mod tests {
         assert_eq!(fin["status"], "ok");
         assert_eq!(fin["attempts"], 2);
         assert_eq!(fin["cited_count"], 2);
+    }
+
+    #[test]
+    fn parses_gap_check_json_and_deduplicates_queries() {
+        let raw = "```json\n{\"gaps\":[\"Missing 2025 revenue\",\"Missing ownership\"],\"follow_up_queries\":[\"ASML Neways 2025 revenue\",\"neways infestos acquisition 2021\",\"neways infestos acquisition 2021\",\"query3\",\"query4\",\"query5\",\"query6\"]}\n```";
+        let used = vec!["ASML Neways 2025 revenue [en]".to_string()];
+        let (gaps, queries) = parse_gap_check_output(raw, &used);
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(
+            queries,
+            vec![
+                "neways infestos acquisition 2021",
+                "query3",
+                "query4",
+                "query5"
+            ]
+        );
+        let (empty_g, empty_q) = parse_gap_check_output("not json", &used);
+        assert!(empty_g.is_empty() && empty_q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deep_research_gap_check_appends_only_new_batches_or_advances_to_reduce() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_src = |idx: usize| SavedSource {
+            index: idx,
+            url: format!("https://example.com/s{idx}"),
+            title: format!("Source {idx}"),
+            source: "Example".to_string(),
+            lang: Some("en".to_string()),
+            published: None,
+            file: Some(format!("research/g/{idx:02}_example-com.md")),
+            headline_only: false,
+            preview: format!("Preview {idx}"),
+            full_text: format!("Fact {idx}. ").repeat(1_200),
+        };
+        let mut state = WorkflowState {
+            workflow: "deep_research".to_string(),
+            workflow_id: "dr-gap-test".to_string(),
+            coordinator: "main".to_string(),
+            tool_prefix: "mcp__web-tools__".to_string(),
+            mode: MODE_PACKED.to_string(),
+            query: "ASML Neways".to_string(),
+            focus: None,
+            deliverable: "research/g/report.md".to_string(),
+            phase: Phase::Map,
+            search_params: Some(SavedSearchParams {
+                depth: 2,
+                max_results: 8,
+                max_chars_per_page: 20_000,
+                lang: OneOrMany::default(),
+                query_by_lang: BTreeMap::new(),
+                region: None,
+                since: None,
+                category: None,
+                max_per_domain: None,
+                domains_allow: Vec::new(),
+                domains_deny: Vec::new(),
+                render: None,
+                search_engine: None,
+                objective: None,
+                output_dir: Some("research/g".to_string()),
+            }),
+            plan_output_path: None,
+            angles: Vec::new(),
+            workers: Vec::new(),
+            corpus: Some(DeepSearchCorpus {
+                query: "ASML Neways".to_string(),
+                slug: "asml-neways".to_string(),
+                rel_dir: "research/g".to_string(),
+                items_rel_path: "research/g/items.json".to_string(),
+                queries_used: vec!["ASML Neways".to_string()],
+                providers: vec!["searxng".to_string()],
+                tried: vec!["searxng".to_string()],
+                notes: Vec::new(),
+                initial_answer: String::new(),
+                sources: (1..=4).map(&make_src).collect(),
+                failed_files: Vec::new(),
+                skipped_count: 0,
+            }),
+            batches: vec![
+                BatchSpec {
+                    id: "batch-01".to_string(),
+                    source_indices: vec![0, 1],
+                    output_path: format!("{WF_ROOT}/dr-gap-test/batch_01.md"),
+                },
+                BatchSpec {
+                    id: "batch-02".to_string(),
+                    source_indices: vec![2, 3],
+                    output_path: format!("{WF_ROOT}/dr-gap-test/batch_02.md"),
+                },
+            ],
+            gap_check_done: false,
+            gap_output_path: None,
+            reduce_attempt: 0,
+            reduce_output_path: None,
+            draft: None,
+            blocked_reason: None,
+            diagnostics: Vec::new(),
+        };
+
+        // Mark initial map batches done -> advance_state enters GapCheck.
+        for b in &state.batches {
+            workspace::write_atomic(dir.path(), &b.output_path, b"Extracted [1].\n").unwrap();
+        }
+        advance_state(dir.path(), &mut state, false).await.unwrap();
+        assert_eq!(state.phase, Phase::GapCheck);
+        assert!(state.gap_output_path.is_some());
+
+        // Appending 2 new sources adds only batch-03, preserving batch-01 and batch-02.
+        state.corpus.as_mut().unwrap().sources.push(make_src(5));
+        state.corpus.as_mut().unwrap().sources.push(make_src(6));
+        append_map_batches_for_range(&mut state, 4);
+        assert_eq!(state.batches.len(), 3);
+        assert_eq!(state.batches[2].id, "batch-03");
+        assert_eq!(state.batches[2].source_indices, vec![4, 5]);
+
+        // Empty follow_up_queries in gap_check.json advances cleanly to Reduce and marks gap_check_done.
+        let gap_rel = state.gap_output_path.clone().unwrap();
+        workspace::write_atomic(
+            dir.path(),
+            &gap_rel,
+            b"{\"gaps\": [], \"follow_up_queries\": []}",
+        )
+        .unwrap();
+        advance_state(dir.path(), &mut state, false).await.unwrap();
+        assert!(state.gap_check_done);
+        assert_eq!(state.phase, Phase::Reduce);
     }
 }

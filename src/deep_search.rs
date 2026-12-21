@@ -617,6 +617,182 @@ pub async fn collect_corpus(
     })
 }
 
+/// Run a targeted follow-up search round for `follow_up_queries` and append any newly
+/// read sources into `corpus` (preserving existing `[1..=N]` indices and files untouched).
+/// Returns the number of newly added full-text sources.
+pub async fn append_follow_up_corpus(
+    workspace_root: &Path,
+    corpus: &mut DeepSearchCorpus,
+    args: &DeepSearchArgs,
+    follow_up_queries: &[String],
+    max_new_pages: usize,
+    allow_private: bool,
+) -> Result<usize> {
+    if follow_up_queries.is_empty() || max_new_pages == 0 {
+        return Ok(0);
+    }
+    let max_results = args.max_results.clamp(1, 20);
+    let max_chars = args.max_chars_per_page.clamp(1_000, 200_000);
+    let render = !matches!(
+        args.render
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off" | "never" | "false" | "0")
+    );
+    let opts = SearchOptions::parse(
+        &args.lang,
+        &args.query_by_lang,
+        args.region.as_deref(),
+        args.since.as_deref(),
+        args.category.as_deref(),
+        args.domains_allow.clone(),
+        args.domains_deny.clone(),
+        args.max_per_domain,
+    )?;
+
+    let langs = opts.search_langs(&corpus.query);
+    let mut log = SearchLog::new(&corpus.query);
+    for fq in follow_up_queries.iter().take(4) {
+        let q = fq.trim();
+        if q.is_empty() {
+            continue;
+        }
+        for lang in select_langs_for_query(q, &langs) {
+            let round = search::search_round(
+                &opts,
+                args.search_engine.as_deref(),
+                q,
+                lang.as_deref(),
+                max_results,
+                args.objective.as_deref(),
+            )
+            .await;
+            log.record(q, lang.as_deref(), round);
+        }
+    }
+
+    for q in log.queries_used {
+        push_unique(&mut corpus.queries_used, q);
+    }
+    for p in log.providers {
+        push_unique(&mut corpus.providers, p);
+    }
+    for t in log.tried {
+        push_unique(&mut corpus.tried, t);
+    }
+    for n in log.notes {
+        push_unique(&mut corpus.notes, n);
+    }
+
+    if log.hits.is_empty() {
+        return Ok(0);
+    }
+
+    let (kept, skipped) = opts.filters.apply(log.hits);
+    let kept = octos_research::filter::interleave_by(kept, |h| {
+        h.lang
+            .as_deref()
+            .map(octos_research::lang::primary)
+            .unwrap_or_default()
+    });
+
+    // Skip URLs already present in Round 1 so existing [1..=N] citations stay stable.
+    let mut seen_canonical: HashSet<String> = corpus
+        .sources
+        .iter()
+        .map(|s| octos_research::urls::dedup_key(&s.url))
+        .collect();
+    let mut fresh_hits = Vec::new();
+    for h in kept {
+        let key = octos_research::urls::dedup_key(&h.url);
+        if seen_canonical.insert(key) {
+            fresh_hits.push(h);
+        }
+    }
+    if fresh_hits.is_empty() {
+        return Ok(0);
+    }
+
+    let reader = fetch::build_reader(render, false, allow_private);
+    let mut st = ReadState {
+        sources: Vec::new(),
+        unread: Vec::new(),
+        failed: Vec::new(),
+        skipped,
+        cap: DomainCap::new(opts.filters.max_per_domain),
+        seen_canonical: corpus
+            .sources
+            .iter()
+            .map(|s| octos_research::urls::dedup_key(&s.url))
+            .collect(),
+    };
+
+    let to_read: Vec<SearchHit> = fresh_hits.into_iter().take(max_new_pages).collect();
+    read_into(&reader, &opts, to_read, &mut st).await;
+
+    let mut new_items: Vec<ResearchItem> = Vec::new();
+    let base_idx = corpus.sources.len();
+    for (i, s) in st.sources.iter().enumerate() {
+        let idx = base_idx + i + 1;
+        let filename = format!("{idx:02}_{}.md", workspace::host_slug(&s.page.final_url));
+        let rel_file = format!("{}/{filename}", corpus.rel_dir);
+        let item = source_item(s, idx, false, &filename);
+        let trimmed_text =
+            octos_research::text::truncate_chars(&s.page.text, max_chars, "\n... (truncated)");
+        let page_content = format!(
+            "---\nurl: {}\nfetched_url: {}\ntitle: {}\nsource: {}\nlang: {}\npublished: {}\nrendered: {}\n---\n\n{}",
+            item.url,
+            one_line(&s.page.final_url),
+            one_line(&item.title),
+            one_line(&item.source),
+            item.lang.as_deref().unwrap_or(""),
+            item.published.as_deref().unwrap_or(""),
+            item.rendered,
+            trimmed_text
+        );
+        workspace::write_atomic(workspace_root, &rel_file, page_content.as_bytes())?;
+
+        let meta_line = source_meta_line(&item);
+        let preview = format!(
+            "{meta_line}\n\n{}",
+            octos_research::text::truncate_chars(
+                &trimmed_text,
+                INLINE_PREVIEW_CHARS,
+                "\n... (truncated)"
+            )
+        );
+        corpus.sources.push(SavedSource {
+            index: idx,
+            url: item.url.clone(),
+            title: item.title.clone(),
+            source: item.source.clone(),
+            lang: item.lang.clone(),
+            published: item.published.clone(),
+            file: Some(rel_file),
+            headline_only: false,
+            preview,
+            full_text: format!("{meta_line}\n\n{trimmed_text}"),
+        });
+        new_items.push(item);
+    }
+
+    corpus.skipped_count += st.skipped.len();
+    if let Ok(full_items) = workspace::resolve_existing_file(workspace_root, &corpus.items_rel_path)
+        && let Ok(text) = std::fs::read_to_string(&full_items)
+        && let Ok(mut doc) = serde_json::from_str::<ItemsDocument>(&text)
+    {
+        doc.items.extend(new_items);
+        doc.skipped.extend(st.skipped);
+        doc.providers = corpus.providers.clone();
+        if let Ok(updated) = serde_json::to_vec_pretty(&doc) {
+            let _ = workspace::write_atomic(workspace_root, &corpus.items_rel_path, &updated);
+        }
+    }
+
+    Ok(st.sources.len())
+}
+
 /// Entrypoint for the deterministic `deep_search` MCP tool.
 pub async fn run_deep_search(
     workspace_root: &Path,

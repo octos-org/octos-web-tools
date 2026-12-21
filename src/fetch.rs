@@ -11,6 +11,7 @@ use crate::ssrf::check_url;
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 15 * 1024 * 1024;
 const DEFAULT_MAX_CHARS: usize = 20_000;
 
 #[derive(Debug, Deserialize)]
@@ -155,30 +156,42 @@ async fn run_fetch_with_policy(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let is_pdf = reader::is_pdf_response(&content_type, current.as_str());
+    let byte_cap = if is_pdf {
+        MAX_PDF_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let mut bytes = Vec::new();
     let mut stream = resp;
     while let Some(chunk) = stream.chunk().await? {
-        let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
+        let remaining = byte_cap.saturating_sub(bytes.len());
         if remaining == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
 
-    let text = String::from_utf8_lossy(&bytes).into_owned();
     let mode = args
         .extract_mode
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let body = if !args.raw && (content_type.contains("html") || looks_like_html(&text)) {
-        if mode == "text" {
-            octos_research::providers::html_to_text(&text)
-        } else {
-            html_to_markdown(&text)
-        }
+    let body = if !args.raw && (is_pdf || bytes.starts_with(b"%PDF-")) {
+        reader::extract_pdf_bytes(bytes)
+            .await
+            .map_err(|e| eyre::eyre!("PDF extraction failed: {e}"))?
     } else {
-        text
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !args.raw && (content_type.contains("html") || looks_like_html(&text)) {
+            if mode == "text" {
+                octos_research::providers::html_to_text(&text)
+            } else {
+                html_to_markdown(&text)
+            }
+        } else {
+            text
+        }
     };
 
     let max_chars = args.max_chars.clamp(256, 100_000);

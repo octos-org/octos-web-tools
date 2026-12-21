@@ -21,6 +21,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 # readability.js). Optional so `deep-crawl` can use the robots.txt and URL
 # helpers without pulling in an HTML parser it does not need.
 dom_smoothie = { version = "0.18", optional = true }
+# Pure-Rust PDF text extraction (includes lopdf >=0.42 bounded object parser).
+pdf-extract = { version = "0.12.1", optional = true }
 sha2 = { version = "0.10", optional = true }
 # HTML selection for results-page engines (`markup.select`) and redirect
 # unwrapping (`markup.unwrap`).
@@ -55,8 +57,10 @@ wreq = { version = "=6.0.0-rc.31", optional = true, features = ["gzip", "brotli"
 wreq-util = { version = "=3.0.0-rc.14", optional = true }
 
 [features]
-default = ["extract", "fetch", "metasearch"]
+default = ["extract", "fetch", "metasearch", "pdf"]
 extract = ["dep:dom_smoothie"]
+# Pure-Rust PDF text extraction for annual reports, filings, and papers.
+pdf = ["dep:pdf-extract"]
 # SSRF checks + DNS-pinned GET (`net`), and with `extract` the polite
 # `reader`.
 fetch = ["dep:reqwest"]

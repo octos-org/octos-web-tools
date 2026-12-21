@@ -7,13 +7,13 @@ Standalone MCP Server (stdio + HTTP) providing **18-engine key-less metasearch**
 | Tool | Description |
 |---|---|
 | `web_search` | Key-less 18-engine sandboxed OctoScript metasearch (`octos-research`) → `SEARXNG_URL` / `AGENT_REACH_URL` → keyed APIs (`Tavily`, `Exa`, `Brave`, `Serper`, `You.com`, `Keenable`, `Perplexity`) with quota rotation → DDG/Bing SERP fallback |
-| `web_fetch` | DNS-pinned SSRF-protected fetch with per-host throttling, 429/503 backoff, readability extraction (`readability`/`markdown`/`text`), and optional headless Chrome rendering |
+| `web_fetch` | DNS-pinned SSRF-protected fetch with per-host throttling, 429/503 backoff, readability & native PDF text extraction (`application/pdf` up to 15 MiB), and optional headless Chrome rendering |
 | `deep_search` | Multi-round search + parallel polite page reading + reference chasing + same-origin site crawl, saving sources + `items.json` (`octos.research.items.v1`) under `research/<slug>/` |
 | `deep_crawl` | Same-origin BFS headless Chrome (CDP) crawler with in-browser `Fetch`-domain SSRF interception, saving numbered Markdown pages under `crawl-<host>/` |
 | `browser_open` | Open a URL in a named headless Chromium tab session (SSRF-protected) |
 | `browser_snapshot` | Capture readable text, indexed interactive refs (`e1..e80`), and optional PNG screenshot |
 | `browser_act` | Interact with the page (`click`, `type`, `press`, `scroll`, `eval`, `wait`, `back`, `close`) |
-| `workflow_driver` | Generic 3-verb (`prepare` / `next` / `finalize`) workflow driver consumed by `octos-harness`'s `workflow_run` (`workflow: "deep_research"` and `"synthesize_research"`) |
+| `workflow_driver` | Generic 3-verb (`prepare` / `next` / `finalize`) workflow driver consumed by `octos-harness`'s `workflow_run` (`workflow: "deep_research"` with automatic 2nd-round gap-check follow-up search and `"synthesize_research"`) |
 
 ## Install & Configure in Octos
 

@@ -62,6 +62,8 @@ pub struct ReaderConfig {
     pub host_interval: Duration,
     pub timeout: Duration,
     pub max_page_bytes: usize,
+    /// Size cap for `application/pdf` documents (annual reports, filings, papers).
+    pub max_pdf_bytes: usize,
     /// Fetch and obey robots.txt (and `Crawl-delay`). Default off: an
     /// operator setting ([`crate::RESPECT_ROBOTS_ENV`]). When off robots.txt
     /// is never requested.
@@ -90,6 +92,7 @@ impl Default for ReaderConfig {
             host_interval: Duration::from_secs(1),
             timeout: Duration::from_secs(15),
             max_page_bytes: 3 * 1024 * 1024,
+            max_pdf_bytes: 15 * 1024 * 1024,
             respect_robots: false,
             keep_html: false,
             fallback_text: None,
@@ -220,6 +223,43 @@ impl Reader {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if is_pdf_response(&ctype, &final_url) {
+            let bytes = net::read_capped_bytes(resp, self.cfg.max_pdf_bytes)
+                .await
+                .map_err(|e| fetch_error(e).at(final_url.clone()))?;
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(
+                    ReadError::new(ReadFailure::UnsupportedContentType, ctype).at(final_url)
+                );
+            }
+            let text = extract_pdf_bytes(bytes).await.map_err(|e| {
+                ReadError::new(
+                    ReadFailure::FetchError,
+                    format!("pdf extraction failed: {e}"),
+                )
+                .at(final_url.clone())
+            })?;
+            if text.is_empty() {
+                return Err(ReadError::new(
+                    ReadFailure::NoMainText,
+                    "PDF contained no extractable text",
+                )
+                .at(final_url));
+            }
+            let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let meta = PageMeta {
+                title: pdf_title_from_url(&final_url),
+                site_name: urls::domain_of(&final_url),
+                ..Default::default()
+            };
+            return Ok(ReadPage {
+                final_url,
+                text,
+                meta,
+                fetched_at,
+                ..Default::default()
+            });
+        }
         if !ctype.is_empty()
             && !ctype.contains("html")
             && !ctype.contains("xml")
@@ -453,5 +493,150 @@ fn robots_error(reason: String) -> ReadError {
         "robots" => ReadError::new(ReadFailure::Robots, ""),
         "robots_unreachable" => ReadError::new(ReadFailure::RobotsUnreachable, ""),
         other => ReadError::new(ReadFailure::Blocked, other.to_string()),
+    }
+}
+
+/// Whether an HTTP response should be treated as a PDF document.
+pub fn is_pdf_response(ctype: &str, url: &str) -> bool {
+    if ctype.contains("application/pdf") {
+        return true;
+    }
+    if ctype.is_empty() || ctype.contains("octet-stream") {
+        let path = url::Url::parse(url)
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_else(|_| url.to_ascii_lowercase());
+        return path.ends_with(".pdf");
+    }
+    false
+}
+
+/// Extract normalized plain text from raw PDF bytes on a blocking thread.
+pub async fn extract_pdf_bytes(bytes: Vec<u8>) -> Result<String, String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("input does not start with %PDF- header".to_string());
+    }
+    #[cfg(feature = "pdf")]
+    {
+        let raw = tokio::task::spawn_blocking(move || {
+            pdf_extract::extract_text_from_mem(&bytes).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("pdf worker failed: {e}"))??;
+        Ok(normalize_pdf_text(&raw))
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = bytes;
+        Err("octos-research built without the `pdf` feature".to_string())
+    }
+}
+
+#[cfg(feature = "pdf")]
+fn normalize_pdf_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 2 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+fn pdf_title_from_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let leaf = parsed.path_segments()?.next_back()?.trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let clean = leaf
+        .strip_suffix(".pdf")
+        .or_else(|| leaf.strip_suffix(".PDF"))
+        .unwrap_or(leaf)
+        .replace(['-', '_'], " ");
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_pdf_responses_by_content_type_or_extension() {
+        assert!(is_pdf_response(
+            "application/pdf; charset=binary",
+            "https://example.com/doc"
+        ));
+        assert!(is_pdf_response(
+            "application/octet-stream",
+            "https://example.com/report.PDF?dl=1"
+        ));
+        assert!(!is_pdf_response(
+            "text/html; charset=utf-8",
+            "https://example.com/report.pdf"
+        ));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[tokio::test]
+    async fn extracts_text_from_valid_pdf_and_rejects_non_pdf() {
+        assert!(
+            extract_pdf_bytes(b"<html>not pdf</html>".to_vec())
+                .await
+                .is_err()
+        );
+
+        // Minimal single-page valid PDF containing ASCII text.
+        let stream = b"BT\n/F1 12 Tf\n72 720 Td\n(ASML Neways 2025 Revenue EUR 490M) Tj\nET\n";
+        let obj4 = format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+            stream.len(),
+            std::str::from_utf8(stream).unwrap()
+        );
+        let mut pdf = Vec::new();
+        let mut offsets = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let objs: Vec<&[u8]> = vec![
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+            obj4.as_bytes(),
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+        ];
+        for obj in &objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj);
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let text = extract_pdf_bytes(pdf)
+            .await
+            .expect("valid PDF should extract");
+        assert!(
+            text.contains("ASML Neways 2025 Revenue EUR 490M"),
+            "unexpected extracted text: {text:?}"
+        );
     }
 }

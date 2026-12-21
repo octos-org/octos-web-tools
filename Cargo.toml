@@ -35,7 +35,7 @@ clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 futures = "0.3"
 htmd = "0.5"
-octos-research = { path = "crates/octos-research", features = ["extract", "fetch", "metasearch", "http", "browser"] }
+octos-research = { path = "crates/octos-research", features = ["extract", "fetch", "metasearch", "http", "browser", "pdf"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
 scraper = "0.22"
