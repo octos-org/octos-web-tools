@@ -11,7 +11,7 @@ use crate::ssrf::check_url;
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-const MAX_PDF_BYTES: usize = 15 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 35 * 1024 * 1024;
 const DEFAULT_MAX_CHARS: usize = 20_000;
 
 #[derive(Debug, Deserialize)]

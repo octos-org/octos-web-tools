@@ -41,7 +41,7 @@ const MAX_SOURCE_FILES: usize = 50;
 
 const PLAN_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const GAP_CHECK_MAX_OUTPUT_TOKENS: u32 = 1_536;
-const MAP_MAX_OUTPUT_TOKENS: u32 = 4_096;
+const MAP_MAX_OUTPUT_TOKENS: u32 = 8_192;
 const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
 const GAP_FOLLOW_UP_MAX_PAGES: usize = 20;
 
@@ -1058,8 +1058,7 @@ fn append_map_batches_for_range(state: &mut WorkflowState, start_idx: usize) {
     let mut cur_bytes = 0usize;
     let mut new_batches: Vec<Vec<usize>> = Vec::new();
 
-    for i in start_idx..corpus.sources.len() {
-        let src = &corpus.sources[i];
+    for (i, src) in corpus.sources.iter().enumerate().skip(start_idx) {
         let clipped =
             octos_research::text::truncate_chars(&src.full_text, MAP_PER_SOURCE_CHAR_LIMIT, "");
         let c = clipped.chars().count();
@@ -1268,7 +1267,7 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
             "allowed_tools": [],
             "max_model_calls": 1,
             "fresh_session": true,
-            "effort": "low",
+            "effort": "off",
             "max_output_tokens": MAP_MAX_OUTPUT_TOKENS,
             "output_path": batch.output_path,
             "state_key": format!("map:{}", batch.id)
@@ -1952,7 +1951,7 @@ mod tests {
         assert!(serde_json::to_string(&n_map).unwrap().len() < 220_000);
         for job in map_jobs {
             assert_eq!(job["phase"], "map");
-            assert_eq!(job["effort"], "low");
+            assert_eq!(job["effort"], "off");
             assert_eq!(job["max_output_tokens"], MAP_MAX_OUTPUT_TOKENS);
             let out = job["output_path"].as_str().unwrap();
             workspace::write_atomic(dir.path(), out, b"Extracted fact [1] and [2].\n").unwrap();

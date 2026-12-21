@@ -92,7 +92,7 @@ impl Default for ReaderConfig {
             host_interval: Duration::from_secs(1),
             timeout: Duration::from_secs(15),
             max_page_bytes: 3 * 1024 * 1024,
-            max_pdf_bytes: 15 * 1024 * 1024,
+            max_pdf_bytes: 35 * 1024 * 1024,
             respect_robots: false,
             keep_html: false,
             fallback_text: None,
