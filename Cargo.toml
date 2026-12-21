@@ -1,31 +1,51 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/octos-research"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "symbols"
+
 [package]
 name = "octos-web-tools"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Standalone MCP server for browser automation, web fetch and search for Octos"
+description = "Standalone MCP server for metasearch, deep research workflows, recursive crawling, web fetch, and browser automation for Octos"
 repository = "https://github.com/octos-org/octos-web-tools"
 
 [[bin]]
 name = "octos-web-tools"
 path = "src/main.rs"
 
+[features]
+default = ["impersonate"]
+# TLS-fingerprint client (`wreq`/BoringSSL, requires cmake on Unix; no-op on Windows).
+impersonate = ["octos-research/impersonate"]
+
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 chromiumoxide = { version = "0.9", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 futures = "0.3"
 htmd = "0.5"
+octos-research = { path = "crates/octos-research", features = ["extract", "fetch", "metasearch", "http", "browser"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
+scraper = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
