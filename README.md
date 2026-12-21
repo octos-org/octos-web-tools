@@ -21,8 +21,18 @@ Standalone MCP Server (stdio + HTTP) providing **18-engine key-less metasearch**
 # Install binary, register MCP connector, and install web-tools + deep-research + deep-crawl skills
 octos ext install web-tools
 
-# Optional: store keyed search provider credentials in the connector's encrypted env
-octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=... SEARXNG_URL=http://127.0.0.1:8888
+# Optional: store search provider config in the connector's encrypted env
+octos mcp env web-tools \
+  AGENT_REACH_URL=http://127.0.0.1:8024 \
+  AGENT_REACH_API_KEY=... \
+  TAVILY_API_KEY=...
+
+# Run deep research over OASP API (automatically uses OASP work groups + shared system-root prefix caching)
+OASP_API_KEY=... octos chat \
+  --api-type oasp \
+  --base-url ws://127.0.0.1:8000/v1/oasp/ws \
+  --model <model-id> \
+  --prompt 'Run deep research on ...'
 ```
 
 > **Build note:** The default `impersonate` feature (for Google mobile results-page search via `wreq`/BoringSSL on Unix) requires `cmake` and a C++ toolchain. On Windows it is a no-op; on Unix without `cmake`, build with `--no-default-features`.

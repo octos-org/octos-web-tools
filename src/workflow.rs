@@ -28,13 +28,20 @@ const MODE_AGENTIC: &str = "agentic";
 const DEFAULT_MAX_ROUNDS: u32 = 16;
 const DEFAULT_MAX_CALLS_PER_TURN: u32 = 24;
 
-/// Per-batch char & byte limits sized so up to 4 concurrent packed map jobs
-/// fit comfortably inside `octos-harness`'s 256 KB `workflow_driver` response cap.
-const MAP_BATCH_CHAR_LIMIT: usize = 36_000;
-const MAP_BATCH_BYTE_LIMIT: usize = 42_000;
-const MAX_NEXT_PROMPT_BYTES: usize = 160_000;
+/// Per-source & per-batch limits sized consistently across partitioning and
+/// prompt building so up to 4 concurrent packed map jobs fit comfortably
+/// inside `octos-harness`'s 256 KB `workflow_driver` response cap.
+const MAP_PER_SOURCE_CHAR_LIMIT: usize = 10_000;
+const MAP_BATCH_CHAR_LIMIT: usize = 40_000;
+const MAP_BATCH_BYTE_LIMIT: usize = 46_000;
+const MAX_NEXT_JSON_BYTES: usize = 200_000;
+const REDUCE_PROMPT_CHAR_BUDGET: usize = 140_000;
 const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
+
+const PLAN_MAX_OUTPUT_TOKENS: u32 = 1_024;
+const MAP_MAX_OUTPUT_TOKENS: u32 = 2_560;
+const REDUCE_MAX_OUTPUT_TOKENS: u32 = 6_144;
 
 const DIRECT_SYNTHESIS_MAX_SOURCES: usize = 12;
 const DIRECT_SYNTHESIS_PER_SOURCE_CHARS: usize = 6_000;
@@ -54,7 +61,8 @@ Rules:\n\
 (2) Preserve each source's exact `[N]` citation number on every extracted fact.\n\
 (3) Organize findings by topic/theme and flag contradictions across sources.\n\
 (4) Use only the provided sources; add nothing from memory.\n\
-(5) Write concisely in the language of the research question.";
+(5) Write concisely in the language of the research question.\n\
+(6) Keep each batch extraction dense and concise (under ~500 words of tight bullets); omit boilerplate and filler.";
 
 const SYNTHESIS_SYSTEM_PROMPT: &str = "\
 You are a research analyst. You write grounded, cited answers using only the numbered source \
@@ -862,8 +870,10 @@ fn partition_corpus_for_synthesis(state: &mut WorkflowState) {
     let mut acc_chars = 0usize;
 
     for (i, src) in corpus.sources.iter().enumerate() {
-        let c = src.full_text.chars().count().min(MAP_BATCH_CHAR_LIMIT);
-        let b = src.full_text.len().min(MAP_BATCH_BYTE_LIMIT);
+        let clipped =
+            octos_research::text::truncate_chars(&src.full_text, MAP_PER_SOURCE_CHAR_LIMIT, "");
+        let c = clipped.chars().count();
+        let b = clipped.len();
         if acc_chars + c > TOTAL_CHAR_LIMIT && !batches.is_empty() {
             break;
         }
@@ -929,6 +939,8 @@ fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
         "allowed_tools": [],
         "max_model_calls": 1,
         "fresh_session": true,
+        "effort": "low",
+        "max_output_tokens": PLAN_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "plan:v1"
     })
@@ -981,13 +993,14 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
     };
     let total_batches = state.batches.len();
     let mut jobs = Vec::new();
-    let mut emitted_bytes = 0usize;
+    let mut emitted_json_bytes = 0usize;
 
     for (idx, batch) in state.batches.iter().enumerate() {
         if workspace::resolve_existing_file(workspace_root, &batch.output_path).is_ok() {
             continue;
         }
-        let per_src = (MAP_BATCH_CHAR_LIMIT / batch.source_indices.len().max(1)).min(12_000);
+        let per_src = (MAP_BATCH_CHAR_LIMIT / batch.source_indices.len().max(1))
+            .min(MAP_PER_SOURCE_CHAR_LIMIT);
         let mut sources_block = String::new();
         for &si in &batch.source_indices {
             if let Some(src) = corpus.sources.get(si) {
@@ -1010,11 +1023,7 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
             idx + 1,
             state.query
         );
-        if !jobs.is_empty() && emitted_bytes + prompt.len() > MAX_NEXT_PROMPT_BYTES {
-            break;
-        }
-        emitted_bytes += prompt.len();
-        jobs.push(json!({
+        let job = json!({
             "item": batch.id,
             "phase": "map",
             "role": "mapper",
@@ -1024,9 +1033,17 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
             "allowed_tools": [],
             "max_model_calls": 1,
             "fresh_session": true,
+            "effort": "low",
+            "max_output_tokens": MAP_MAX_OUTPUT_TOKENS,
             "output_path": batch.output_path,
             "state_key": format!("map:{}", batch.id)
-        }));
+        });
+        let job_bytes = serde_json::to_string(&job).map(|s| s.len()).unwrap_or(0);
+        if !jobs.is_empty() && emitted_json_bytes + job_bytes > MAX_NEXT_JSON_BYTES {
+            break;
+        }
+        emitted_json_bytes += job_bytes;
+        jobs.push(job);
     }
     jobs
 }
@@ -1050,7 +1067,7 @@ fn build_reduce_job(
             "Synthesize these {} independent research briefings into one cohesive, cited report:\n\n",
             state.workers.len()
         ));
-        let per_worker = (MAX_NEXT_PROMPT_BYTES / state.workers.len().max(1)).min(24_000);
+        let per_worker = (REDUCE_PROMPT_CHAR_BUDGET / state.workers.len().max(1)).min(24_000);
         for (i, w) in state.workers.iter().enumerate() {
             let path = workspace::resolve_existing_file(workspace_root, &w.output_path)?;
             let text = std::fs::read_to_string(path)?;
@@ -1068,7 +1085,7 @@ fn build_reduce_job(
             "Synthesize these {} batch extractions (covering {source_count} total numbered sources) into one grounded report. Preserve the original `[N]` citation numbers:\n\n",
             state.batches.len()
         ));
-        let per_batch = (MAX_NEXT_PROMPT_BYTES / state.batches.len().max(1)).min(24_000);
+        let per_batch = (REDUCE_PROMPT_CHAR_BUDGET / state.batches.len().max(1)).min(24_000);
         for (i, b) in state.batches.iter().enumerate() {
             let path = workspace::resolve_existing_file(workspace_root, &b.output_path)?;
             let text = std::fs::read_to_string(path)?;
@@ -1109,6 +1126,8 @@ fn build_reduce_job(
         "allowed_tools": [],
         "max_model_calls": 1,
         "fresh_session": true,
+        "effort": "medium",
+        "max_output_tokens": REDUCE_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": format!("reduce:attempt-{attempt}")
     }))
@@ -1606,9 +1625,10 @@ mod tests {
         let src_dir = dir.path().join("research/large");
         std::fs::create_dir_all(&src_dir).unwrap();
 
-        // Create 3 large sources (~25K chars each = ~75K > DIRECT_SYNTHESIS_TOTAL_CHARS)
-        // so partitioning enters `Phase::Map` with multiple batches.
-        for i in 1..=3 {
+        // Create 6 large sources (~25K chars each; clipped to 10K per source during
+        // partitioning = 60K effective chars) so partitioning enters `Phase::Map`
+        // with 2 balanced batches (not 6 single-source batches).
+        for i in 1..=6 {
             let body = format!(
                 "---\nurl: https://example.com/s{i}\ntitle: Source {i}\nsource: Example\n---\n\n{}",
                 format!("Fact {i} measured at {}%. ", i * 10).repeat(1_200)
@@ -1632,7 +1652,7 @@ mod tests {
         .unwrap();
         let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
 
-        // Next emits map batches, all staying well under 256 KB.
+        // Next emits balanced map batches, all staying well under 256 KB after JSON encoding.
         let n_map = dispatch(
             dir.path(),
             json!({
@@ -1645,10 +1665,16 @@ mod tests {
         .await
         .unwrap();
         let map_jobs = n_map["jobs"].as_array().unwrap();
-        assert!(map_jobs.len() >= 2, "expected multiple map batches");
+        assert_eq!(
+            map_jobs.len(),
+            2,
+            "expected 6 clipped sources to pack into 2 batches"
+        );
         assert!(serde_json::to_string(&n_map).unwrap().len() < 220_000);
         for job in map_jobs {
             assert_eq!(job["phase"], "map");
+            assert_eq!(job["effort"], "low");
+            assert_eq!(job["max_output_tokens"], MAP_MAX_OUTPUT_TOKENS);
             let out = job["output_path"].as_str().unwrap();
             workspace::write_atomic(dir.path(), out, b"Extracted fact [1] and [2].\n").unwrap();
         }
@@ -1667,6 +1693,8 @@ mod tests {
         .unwrap();
         let red1 = &n_red1["jobs"][0];
         assert_eq!(red1["phase"], "reduce");
+        assert_eq!(red1["effort"], "medium");
+        assert_eq!(red1["max_output_tokens"], REDUCE_MAX_OUTPUT_TOKENS);
         assert_eq!(red1["state_key"], "reduce:attempt-1");
         let red1_out = red1["output_path"].as_str().unwrap();
 
