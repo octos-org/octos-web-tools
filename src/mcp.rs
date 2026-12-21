@@ -63,7 +63,7 @@ impl McpServer {
             },
             {
                 "name": "web_search",
-                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG, then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine, and objective.",
+                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG or Agent Reach (`AGENT_REACH_URL`), then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine (including `agent_reach` or `agent_reach:<channel>`), and objective.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -91,7 +91,7 @@ impl McpServer {
                         },
                         "search_engine": {
                             "type": "string",
-                            "description": "Specific provider to try first (metasearch, gdelt, google_news_rss, searxng, tavily, exa, brave, serper, you, keenable, perplexity, duckduckgo, bing_cdp, or all)"
+                            "description": "Specific provider to try first (metasearch, gdelt, google_news_rss, searxng, agent_reach, agent_reach:<channel>, tavily, exa, brave, serper, you, keenable, perplexity, duckduckgo, bing_cdp, or all)"
                         },
                         "objective": {
                             "type": "string",

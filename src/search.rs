@@ -204,9 +204,33 @@ pub fn auto_plan(news: bool, allow_serp_scrape: bool) -> Vec<Provider> {
         news,
         metasearch: octos_research::metasearch::enabled(|k| std::env::var(k).ok()),
         searxng_configured: env_nonempty(octos_research::SEARXNG_URL_ENV).is_some(),
+        agent_reach_configured: env_nonempty(octos_research::AGENT_REACH_URL_ENV).is_some(),
         keyed: keyed_available(),
         allow_serp_scrape,
     })
+}
+
+/// Parse an explicit `search_engine` string, supporting `agent_reach:<channel>`
+/// (e.g. `agent_reach:github`, `agent_reach:web`, `agent_reach:reddit`).
+pub fn parse_explicit_engine(raw: &str) -> Option<(Provider, Option<String>)> {
+    let trimmed = raw.trim();
+    if let Some((prefix, channel)) = trimmed.split_once(':') {
+        let p = Provider::from_id(prefix)?;
+        if p == Provider::AgentReach {
+            let ch = channel.trim().to_ascii_lowercase();
+            if !ch.is_empty()
+                && ch.len() <= 32
+                && ch.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
+            {
+                return Some((Provider::AgentReach, Some(ch)));
+            }
+            return None;
+        }
+        return None;
+    }
+    Provider::from_id(trimmed).map(|p| (p, None))
 }
 
 const REFERENCE_ENGINES: &[&str] = &["wikipedia", "wikidata"];
@@ -356,20 +380,30 @@ pub async fn search_round(
         .map(str::trim)
         .filter(|e| !e.is_empty() && *e != "auto");
     if let Some("all") = explicit {
-        run_parallel(opts, &plan, query, lang, count, objective, &mut out).await;
+        run_parallel(opts, &plan, query, lang, count, objective, None, &mut out).await;
         return out;
     }
     if let Some(id) = explicit {
-        match Provider::from_id(id) {
-            Some(p) if p.is_serp_scrape() && !opts.allow_serp_scrape => {
+        match parse_explicit_engine(id) {
+            Some((p, _)) if p.is_serp_scrape() && !opts.allow_serp_scrape => {
                 out.errors.push(format!(
                     "{}: disabled (set {}=1 to enable results-page search)",
                     p.id(),
                     octos_research::SERP_SCRAPE_ENV
                 ));
             }
-            Some(p) => {
-                run_parallel(opts, &[p], query, lang, count, objective, &mut out).await;
+            Some((p, ar_channel)) => {
+                run_parallel(
+                    opts,
+                    &[p],
+                    query,
+                    lang,
+                    count,
+                    objective,
+                    ar_channel.as_deref(),
+                    &mut out,
+                )
+                .await;
                 if !out.hits.is_empty() || !out.answer.is_empty() {
                     return out;
                 }
@@ -385,7 +419,7 @@ pub async fn search_round(
         .filter(|p| p.is_free_structured() || *p == Provider::Searxng)
         .collect();
     if !first.is_empty() {
-        run_parallel(opts, &first, query, lang, count, objective, &mut out).await;
+        run_parallel(opts, &first, query, lang, count, objective, None, &mut out).await;
     }
     // If metasearch returned empty on a news query, try direct GDELT + Google News RSS.
     if news && out.hits.is_empty() && first.contains(&Provider::Metasearch) {
@@ -393,17 +427,18 @@ pub async fn search_round(
             .into_iter()
             .filter(|p| !first.contains(p))
             .collect();
-        run_parallel(opts, &direct, query, lang, count, objective, &mut out).await;
+        run_parallel(opts, &direct, query, lang, count, objective, None, &mut out).await;
     }
 
     // If free tier returned only reference entries (Wikipedia/Wikidata) and metasearch is off,
-    // allow downstream keyed/SERP tiers to supply web hits.
+    // allow downstream optional/keyed/SERP tiers to supply web hits.
     let only_reference = !news && !out.hits.is_empty() && out.hits.iter().all(is_reference_hit);
     if out.hits.len() >= count as usize && !only_reference {
         return out;
     }
 
-    // Tier 3: keyed APIs with sequential rotation on quota/rate-limit/error until `count` is filled.
+    // Tier 3: optional self-hosted Agent Reach (when `AGENT_REACH_URL` is configured) followed by
+    // keyed APIs with sequential rotation on quota/rate-limit/error until `count` is filled.
     let keyed: Vec<Provider> = plan
         .iter()
         .copied()
@@ -413,7 +448,7 @@ pub async fn search_round(
         if out.hits.len() >= count as usize && !only_reference {
             break;
         }
-        run_parallel(opts, &[p], query, lang, count, objective, &mut out).await;
+        run_parallel(opts, &[p], query, lang, count, objective, None, &mut out).await;
     }
 
     // Tier 4: legacy SERP fallback only when metasearch is off (metasearch already runs its own
@@ -424,7 +459,7 @@ pub async fn search_round(
                 break;
             }
             let before = out.hits.len();
-            run_parallel(opts, &[p], query, lang, count, objective, &mut out).await;
+            run_parallel(opts, &[p], query, lang, count, objective, None, &mut out).await;
             if out.hits.len() > before {
                 break;
             }
@@ -434,6 +469,7 @@ pub async fn search_round(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_parallel(
     opts: &SearchOptions,
     providers: &[Provider],
@@ -441,12 +477,13 @@ async fn run_parallel(
     lang: Option<&str>,
     count: u8,
     objective: Option<&str>,
+    agent_reach_channel: Option<&str>,
     out: &mut RoundOut,
 ) {
     let futs = providers.iter().map(|p| async move {
         let r = tokio::time::timeout(
             Duration::from_secs(40),
-            run_provider(opts, *p, query, lang, count, objective),
+            run_provider(opts, *p, query, lang, count, objective, agent_reach_channel),
         )
         .await
         .unwrap_or_else(|_| Err("timed out".to_string()));
@@ -520,6 +557,7 @@ async fn run_provider(
     lang: Option<&str>,
     count: u8,
     objective: Option<&str>,
+    agent_reach_channel: Option<&str>,
 ) -> std::result::Result<ProviderOut, String> {
     let client = api_client();
     let since = opts.filters.since.as_ref();
@@ -560,6 +598,25 @@ async fn run_provider(
                 hits,
                 ..Default::default()
             })
+        }
+        Provider::AgentReach => {
+            let base = key(octos_research::AGENT_REACH_URL_ENV)?;
+            let url = agent_reach_search_url(&base)?;
+            let channel = agent_reach_channel
+                .map(str::to_string)
+                .or_else(|| env_nonempty(octos_research::AGENT_REACH_CHANNEL_ENV))
+                .unwrap_or_else(|| "web".to_string());
+            let mut req = client.post(url).json(&json!({
+                "query": query,
+                "channel": channel,
+                "limit": count.min(20),
+                "timeout": 30
+            }));
+            if let Some(token) = env_nonempty(octos_research::AGENT_REACH_API_KEY_ENV) {
+                req = req.bearer_auth(token);
+            }
+            let text = send_text(req, "AgentReach").await?;
+            parse_agent_reach(&text, &channel)
         }
         Provider::Tavily => {
             let mut body = json!({
@@ -1111,6 +1168,63 @@ fn parse_keenable(text: &str) -> std::result::Result<ProviderOut, String> {
     })
 }
 
+fn agent_reach_search_url(base: &str) -> std::result::Result<String, String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid AGENT_REACH_URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("AGENT_REACH_URL must use http:// or https://".to_string());
+    }
+    if trimmed.ends_with("/v1/search") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}/v1/search"))
+    }
+}
+
+fn parse_agent_reach(text: &str, channel: &str) -> std::result::Result<ProviderOut, String> {
+    let data = parse_json(text, "AgentReach")?;
+    if data.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = data["error"]["code"].as_str().unwrap_or("UPSTREAM_BROKEN");
+        let msg = data["error"]["message"]
+            .as_str()
+            .unwrap_or("Agent Reach search failed");
+        return Err(format!("{code}: {msg}"));
+    }
+    let backend = data
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(channel);
+    let hits = data["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let raw_text = field(item, "text");
+            let snippet = octos_research::text::truncate_chars(raw_text, 500, "...");
+            let mut h = hit(
+                field(item, "url"),
+                field(item, "title"),
+                &snippet,
+                "agent_reach",
+            )?;
+            h.published = octos_research::date::to_iso(field(item, "published_at"));
+            let author = field(item, "author").trim();
+            if !author.is_empty() {
+                h.source = Some(author.to_string());
+            } else {
+                h.source = Some(channel.to_string());
+            }
+            h.engines = vec![format!("{channel}:{backend}")];
+            Some(h)
+        })
+        .collect();
+    Ok(ProviderOut {
+        hits,
+        ..Default::default()
+    })
+}
+
 fn parse_perplexity(text: &str) -> std::result::Result<ProviderOut, String> {
     let data = parse_json(text, "Perplexity")?;
     let answer = data["choices"][0]["message"]["content"]
@@ -1173,5 +1287,71 @@ mod tests {
         assert_eq!(body["objective"], "Find tokio runtime docs");
         let no_obj = keenable_body("rust async", 5, None, Some("   "));
         assert!(no_obj.get("objective").is_none());
+    }
+
+    #[test]
+    fn agent_reach_url_channel_parsing_and_response_decoding() {
+        assert_eq!(
+            agent_reach_search_url("http://10.145.201.210:8024/").unwrap(),
+            "http://10.145.201.210:8024/v1/search"
+        );
+        assert_eq!(
+            agent_reach_search_url("http://10.145.201.210:8024/v1/search").unwrap(),
+            "http://10.145.201.210:8024/v1/search"
+        );
+        assert!(agent_reach_search_url("ftp://10.145.201.210:8024").is_err());
+
+        assert_eq!(
+            parse_explicit_engine("agent_reach"),
+            Some((Provider::AgentReach, None))
+        );
+        assert_eq!(
+            parse_explicit_engine("agent_reach:github"),
+            Some((Provider::AgentReach, Some("github".into())))
+        );
+        assert_eq!(parse_explicit_engine("agent_reach:bad/ch"), None);
+
+        let payload = r#"{
+            "schema_version": 1,
+            "ok": true,
+            "channel": "web",
+            "action": "search",
+            "backend": "exa",
+            "items": [{
+                "title": "Tokio Runtime",
+                "url": "https://docs.rs/tokio/latest/tokio/runtime/",
+                "author": "tokio-rs",
+                "published_at": "2026-10-01T00:00:00Z",
+                "text": "Asynchronous runtime for Rust."
+            }]
+        }"#;
+        let out = parse_agent_reach(payload, "web").unwrap();
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].provider, "agent_reach");
+        assert_eq!(out.hits[0].title, "Tokio Runtime");
+        assert_eq!(out.hits[0].engines, vec!["web:exa"]);
+        assert_eq!(out.hits[0].source.as_deref(), Some("tokio-rs"));
+
+        let err_payload =
+            r#"{"ok":false,"error":{"code":"RATE_LIMITED","message":"429 too many requests"}}"#;
+        let err = parse_agent_reach(err_payload, "web").err().unwrap();
+        assert!(is_quota_or_rate_limit_error(&err));
+
+        let planned = plan::plan(&PlanInput {
+            metasearch: true,
+            searxng_configured: true,
+            agent_reach_configured: true,
+            keyed: vec![Provider::Tavily],
+            ..Default::default()
+        });
+        assert_eq!(
+            planned,
+            vec![
+                Provider::Metasearch,
+                Provider::Searxng,
+                Provider::AgentReach,
+                Provider::Tavily
+            ]
+        );
     }
 }

@@ -49,12 +49,12 @@ description: Deep multi-round web research with parallel polite fetching, refere
 - `category`: `auto` (default), `news`, `general`, `science`, `it`, or `social`.
 - `max_per_domain`, `domains_allow`, `domains_deny`: source diversity and domain filters.
 - `render`: `auto` (default, falls back to headless Chrome on JS-heavy or blocked pages) or `off` (plain HTTP only).
-- `search_engine`: optional provider override (`metasearch`, `gdelt`, `google_news_rss`, `searxng`, `tavily`, `exa`, `brave`, `serper`, `you`, `keenable`, `perplexity`, `duckduckgo`, `bing_cdp`, or `all`).
+- `search_engine`: optional provider override (`metasearch`, `gdelt`, `google_news_rss`, `searxng`, `agent_reach`, `agent_reach:<channel>`, `tavily`, `exa`, `brave`, `serper`, `you`, `keenable`, `perplexity`, `duckduckgo`, `bing_cdp`, or `all`).
 - `objective`: optional 1–3 sentence ranking objective (sent to Keenable only).
 
 ## Providers & Automation Policy (ADR 0002 §6)
 
 1. **Key-less Metasearch** (default on, 18 sandboxed OctoScript engines): GDELT, Google News RSS, publisher RSS feeds, arXiv, OpenAlex, Hacker News, GitHub, Stack Exchange, Mastodon, Wikipedia, Wikidata, plus results-page engines (DuckDuckGo, Bing, Bing News, Brave Web, Google). Disable results-page engines with `OCTOS_ALLOW_SERP_SCRAPE=0`, or disable metasearch with `OCTOS_METASEARCH=0`.
-2. **Self-hosted SearXNG** when `SEARXNG_URL` is set (`json` format enabled).
+2. **Self-hosted SearXNG / Agent Reach** when `SEARXNG_URL` (`json` format enabled) or `AGENT_REACH_URL` (optional `AGENT_REACH_API_KEY`, `AGENT_REACH_CHANNEL`) is set.
 3. **Keyed APIs** (configured via `octos mcp env web-tools KEY=VAL`): `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `YDC_API_KEY`, `KEENABLE_API_KEY`, `PERPLEXITY_API_KEY` — automatically rotating on 429/quota errors.
 4. **Polite reading**: honest User-Agent (`octos-research/1.0`), per-host spacing (`DEEP_SEARCH_HOST_INTERVAL_MS`, default 1000ms), 429/503 `Retry-After` backoff, DNS-pinned SSRF checks on every hop and inside headless Chrome, no CAPTCHA/paywall bypass, and optional `OCTOS_RESPECT_ROBOTS=1`.

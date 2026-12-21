@@ -6,7 +6,7 @@ Standalone MCP Server (stdio + HTTP) providing **18-engine key-less metasearch**
 
 | Tool | Description |
 |---|---|
-| `web_search` | Key-less 18-engine sandboxed OctoScript metasearch (`octos-research`) → `SEARXNG_URL` → keyed APIs (`Tavily`, `Exa`, `Brave`, `Serper`, `You.com`, `Keenable`, `Perplexity`) with quota rotation → DDG/Bing SERP fallback |
+| `web_search` | Key-less 18-engine sandboxed OctoScript metasearch (`octos-research`) → `SEARXNG_URL` / `AGENT_REACH_URL` → keyed APIs (`Tavily`, `Exa`, `Brave`, `Serper`, `You.com`, `Keenable`, `Perplexity`) with quota rotation → DDG/Bing SERP fallback |
 | `web_fetch` | DNS-pinned SSRF-protected fetch with per-host throttling, 429/503 backoff, readability extraction (`readability`/`markdown`/`text`), and optional headless Chrome rendering |
 | `deep_search` | Multi-round search + parallel polite page reading + reference chasing + same-origin site crawl, saving sources + `items.json` (`octos.research.items.v1`) under `research/<slug>/` |
 | `deep_crawl` | Same-origin BFS headless Chrome (CDP) crawler with in-browser `Fetch`-domain SSRF interception, saving numbered Markdown pages under `crawl-<host>/` |
@@ -37,6 +37,6 @@ octos-web-tools --http 127.0.0.1:8093 --workspace /path/to/workspace
 
 ## Environment Variables (Configure via `octos mcp env web-tools KEY=VAL`)
 
-- **Search providers (all optional; key-less metasearch works out of the box):** `SEARXNG_URL`, `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `YDC_API_KEY`, `KEENABLE_API_KEY`, `PERPLEXITY_API_KEY`, `GITHUB_TOKEN`, `OPENALEX_API_KEY`, `STACKEXCHANGE_KEY`.
+- **Search providers (all optional; key-less metasearch works out of the box):** `SEARXNG_URL`, `AGENT_REACH_URL` (with optional `AGENT_REACH_API_KEY`, `AGENT_REACH_CHANNEL`), `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `YDC_API_KEY`, `KEENABLE_API_KEY`, `PERPLEXITY_API_KEY`, `GITHUB_TOKEN`, `OPENALEX_API_KEY`, `STACKEXCHANGE_KEY`.
 - **Metasearch & crawling controls:** `OCTOS_METASEARCH=0`, `OCTOS_ALLOW_SERP_SCRAPE=0`, `OCTOS_RESPECT_ROBOTS=1`, `OCTOS_BROWSER=off|auto|window|headless`, `DEEP_SEARCH_HOST_INTERVAL_MS` (default `1000`), `DEEP_SEARCH_MAX_BROWSERS` (default `3`).
 - **Browser & dev:** `CHROME_PATH`, `OCTOS_WEB_ALLOW_PRIVATE=1` (opt-in escape hatch for local dev; blocked by default).

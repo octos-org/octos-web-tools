@@ -125,6 +125,16 @@ pub fn read_blocked_in_browser(lookup: impl Fn(&str) -> Option<String>) -> bool 
 /// (e.g. `http://127.0.0.1:8888`).
 pub const SEARXNG_URL_ENV: &str = "SEARXNG_URL";
 
+/// Environment variable naming an optional self-hosted Agent Reach API base URL
+/// (e.g. `http://10.145.201.210:8024`).
+pub const AGENT_REACH_URL_ENV: &str = "AGENT_REACH_URL";
+
+/// Optional Bearer API key for the Agent Reach API server.
+pub const AGENT_REACH_API_KEY_ENV: &str = "AGENT_REACH_API_KEY";
+
+/// Optional default channel for Agent Reach searches (default: `web`).
+pub const AGENT_REACH_CHANNEL_ENV: &str = "AGENT_REACH_CHANNEL";
+
 /// Whether results-page search (see [`SERP_SCRAPE_ENV`]) is on.
 /// Unset: on (the default, OctoSense ADR 0002 §6 amendment). Set: on only
 /// for `1`/`true`/`yes`/`on`; any other value, including an empty or
@@ -166,9 +176,9 @@ pub fn no_results_message(query: &str, tried: &[String]) -> String {
     format!(
         "No results for: {query}\n\nProviders tried: {tried}.\n\n\
          For more results on general queries, add a search API key (BRAVE_API_KEY, \
-         SERPER_API_KEY, TAVILY_API_KEY, YDC_API_KEY, KEENABLE_API_KEY or PERPLEXITY_API_KEY) or set \
+         SERPER_API_KEY, TAVILY_API_KEY, YDC_API_KEY, KEENABLE_API_KEY or PERPLEXITY_API_KEY), set \
          {SEARXNG_URL_ENV} to a self-hosted SearXNG instance (with the `json` format \
-         enabled). For news, use category \"news\" or a recent `since`. Results-page \
+         enabled), or set {AGENT_REACH_URL_ENV} to an Agent Reach API server. For news, use category \"news\" or a recent `since`. Results-page \
          search (DuckDuckGo, Bing, Brave and Google results pages, the way SearXNG \
          searches) is on unless {SERP_SCRAPE_ENV}=0; an engine that answered with a \
          challenge page is suspended for a while (octos does not solve challenges). Note: \

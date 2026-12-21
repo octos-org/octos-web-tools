@@ -18,6 +18,8 @@ pub enum Provider {
     Gdelt,
     GoogleNewsRss,
     Searxng,
+    /// Optional self-hosted Agent Reach API server (`AGENT_REACH_URL`).
+    AgentReach,
     Serper,
     Tavily,
     Exa,
@@ -42,6 +44,7 @@ impl Provider {
             Provider::Gdelt => "gdelt",
             Provider::GoogleNewsRss => "google_news_rss",
             Provider::Searxng => "searxng",
+            Provider::AgentReach => "agent_reach",
             Provider::Serper => "serper",
             Provider::Tavily => "tavily",
             Provider::Exa => "exa",
@@ -60,6 +63,7 @@ impl Provider {
             "gdelt" => Provider::Gdelt,
             "google_news_rss" => Provider::GoogleNewsRss,
             "searxng" => Provider::Searxng,
+            "agent_reach" | "agent-reach" => Provider::AgentReach,
             "serper" => Provider::Serper,
             "tavily" => Provider::Tavily,
             "exa" => Provider::Exa,
@@ -197,6 +201,8 @@ pub struct PlanInput {
     /// The metasearch is enabled (see [`crate::metasearch::enabled`]).
     pub metasearch: bool,
     pub searxng_configured: bool,
+    /// Self-hosted Agent Reach API server configured (`AGENT_REACH_URL`).
+    pub agent_reach_configured: bool,
     /// Keyed providers that have a key, in the caller's priority order.
     pub keyed: Vec<Provider>,
     /// Results-page search (DuckDuckGo HTML, then Bing in headless Chrome),
@@ -224,6 +230,9 @@ pub fn plan(input: &PlanInput) -> Vec<Provider> {
     }
     if input.searxng_configured {
         out.push(Provider::Searxng);
+    }
+    if input.agent_reach_configured {
+        out.push(Provider::AgentReach);
     }
     for p in &input.keyed {
         if !out.contains(p) && !p.is_serp_scrape() {
