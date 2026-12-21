@@ -1014,7 +1014,7 @@ impl Metasearch {
         // Interleave so no single feed/page takes every top position.
         let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
         let items = (0..longest).flat_map(|k| lists.iter().filter_map(move |list| list.get(k)));
-        let hits = items
+        let hits: Vec<RankedHit> = items
             .filter_map(|v| normalize_item(v, &m.id, m.kind, default_lang))
             .take(req.count.max(1))
             .map(|hit| RankedHit {
@@ -1024,6 +1024,15 @@ impl Metasearch {
                 hit,
             })
             .collect();
+        if m.results_page && !hits.is_empty() {
+            let plain: Vec<SearchHit> = hits.iter().map(|r| r.hit.clone()).collect();
+            if !results_match_query(query, &plain) {
+                return Err(CallError::Failed(
+                    "results unrelated to query (anti-bot/honeypot response)".to_string(),
+                    None,
+                ));
+            }
+        }
         Ok((hits, all_cached, partial))
     }
 
@@ -1295,4 +1304,91 @@ fn normalize_item(
             .unwrap_or(kind),
         ..Default::default()
     })
+}
+
+/// Detect anti-bot honeypot SERP responses where a results-page engine returns
+/// HTTP 200 with completely unrelated random results (e.g. Bing returning FedEx
+/// or Windows Support links for a semiconductor query).
+///
+/// Returns `true` if the query has no extractable tokens or at least one hit's
+/// title, URL, or snippet matches a meaningful token from `query`.
+pub fn results_match_query(query: &str, hits: &[SearchHit]) -> bool {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "into", "about", "what", "how", "why",
+        "who", "are", "all", "new", "site", "pdf", "com", "org", "www",
+    ];
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in query.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let w = raw.to_ascii_lowercase();
+        if w.len() >= 3 && !STOP.contains(&w.as_str()) && !tokens.contains(&w) {
+            tokens.push(w);
+        }
+    }
+    let mut cjk_run = Vec::new();
+    for ch in query.chars().chain(std::iter::once(' ')) {
+        if matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF) {
+            cjk_run.push(ch);
+        } else {
+            if cjk_run.len() >= 2 {
+                for win in cjk_run.windows(2) {
+                    let g: String = win.iter().collect();
+                    if !tokens.contains(&g) {
+                        tokens.push(g);
+                    }
+                }
+            }
+            cjk_run.clear();
+        }
+    }
+    if tokens.is_empty() {
+        return true;
+    }
+    hits.iter().any(|h| {
+        let hay = format!(
+            "{} {} {}",
+            h.title.to_ascii_lowercase(),
+            h.url.to_ascii_lowercase(),
+            h.snippet.to_ascii_lowercase()
+        );
+        tokens.iter().any(|t| hay.contains(t.as_str()))
+    })
+}
+
+#[cfg(test)]
+mod query_match_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unrelated_honeypot_serp_results_and_accepts_on_topic_hits() {
+        let honeypot = vec![
+            SearchHit {
+                title: "FedEx Tracking".into(),
+                url: "https://www.fedex.com/en-us/tracking.html".into(),
+                snippet: "Track your shipping package with FedEx.".into(),
+                ..Default::default()
+            },
+            SearchHit {
+                title: "Microsoft Account Sign In".into(),
+                url: "https://account.microsoft.com/".into(),
+                snippet: "Manage your Microsoft profile.".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(!results_match_query(
+            "Frencken ASML lithography supplier",
+            &honeypot
+        ));
+        assert!(!results_match_query("ASML 光刻机 供应链 蔡司", &honeypot));
+
+        let real = vec![SearchHit {
+            title: "Frencken Group FY2025 Semiconductor Results".into(),
+            url: "https://www.frenckengroup.com/news".into(),
+            snippet: "Front-end lithography mechatronics modules for European customers.".into(),
+            ..Default::default()
+        }];
+        assert!(results_match_query(
+            "Frencken ASML lithography supplier",
+            &real
+        ));
+    }
 }

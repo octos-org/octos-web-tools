@@ -39,7 +39,7 @@ const REDUCE_PROMPT_CHAR_BUDGET: usize = 140_000;
 const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
 
-const PLAN_MAX_OUTPUT_TOKENS: u32 = 1_536;
+const PLAN_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const MAP_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
@@ -945,7 +945,7 @@ fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
         "allowed_tools": [],
         "max_model_calls": 1,
         "fresh_session": true,
-        "effort": "low",
+        "effort": "off",
         "max_output_tokens": PLAN_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "plan:v1"

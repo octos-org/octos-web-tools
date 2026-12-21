@@ -780,6 +780,11 @@ async fn run_provider(
                 return Err("disabled".to_string());
             }
             let hits = bing_cdp_hits(query, count).await?;
+            if !hits.is_empty() && !octos_research::metasearch::results_match_query(query, &hits) {
+                return Err(
+                    "bing_cdp results unrelated to query (anti-bot/honeypot response)".to_string(),
+                );
+            }
             Ok(ProviderOut {
                 hits,
                 ..Default::default()
