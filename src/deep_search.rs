@@ -875,10 +875,19 @@ async fn read_into(
     hits: Vec<SearchHit>,
     st: &mut ReadState,
 ) {
+    let yt_via_agent_reach = crate::youtube::configured_agent_reach_url().is_some();
     let urls: Vec<String> = hits.iter().map(|h| h.url.clone()).collect();
     let read_futs: Vec<_> = urls
         .iter()
-        .map(|u| async move { reader.read(u).await.map(ReadPage::from_shared) })
+        .map(|u| async move {
+            if yt_via_agent_reach && crate::youtube::is_youtube_video_url(u) {
+                crate::youtube::fetch_transcript(u, None)
+                    .await
+                    .map(ReadPage::from_shared)
+            } else {
+                reader.read(u).await.map(ReadPage::from_shared)
+            }
+        })
         .collect();
     let results: Vec<std::result::Result<ReadPage, octos_research::ReadError>> =
         stream::iter(read_futs)

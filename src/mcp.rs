@@ -40,7 +40,7 @@ impl McpServer {
         json!([
             {
                 "name": "web_fetch",
-                "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), and optional headless Chrome rendering for JS-heavy or blocked pages.",
+                "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), optional headless Chrome rendering for JS-heavy or blocked pages, and automatic YouTube video transcript extraction when `AGENT_REACH_URL` is configured.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -56,6 +56,10 @@ impl McpServer {
                             "type": "string",
                             "enum": ["auto", "off"],
                             "description": "auto (default): render JS-heavy/blocked pages in headless Chrome; off: plain HTTP only"
+                        },
+                        "lang": {
+                            "type": "string",
+                            "description": "Preferred subtitle language(s) for YouTube video URLs (e.g. \"en,zh-Hans\")"
                         }
                     },
                     "required": ["url"]
@@ -63,7 +67,7 @@ impl McpServer {
             },
             {
                 "name": "web_search",
-                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG or Agent Reach (`AGENT_REACH_URL`), then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine (including `agent_reach` or `agent_reach:<channel>`), and objective.",
+                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG or Agent Reach (`AGENT_REACH_URL`), then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine (including `agent_reach`, `agent_reach:youtube`, or `agent_reach:<channel>`), and objective.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
