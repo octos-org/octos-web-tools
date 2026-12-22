@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -12,19 +13,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{error, info};
 
 use crate::browser::{BrowserActArgs, BrowserManager, BrowserOpenArgs, BrowserSnapshotArgs};
+use crate::crawl::{DeepCrawlArgs, run_deep_crawl};
+use crate::deep_search::{DeepSearchArgs, run_deep_search};
 use crate::fetch::{FetchArgs, run_fetch};
 use crate::search::{SearchArgs, run_search};
+use crate::workflow;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
 pub struct McpServer {
+    workspace: PathBuf,
     allow_private: bool,
     browser: BrowserManager,
 }
 
 impl McpServer {
-    pub fn new(allow_private: bool) -> Self {
+    pub fn new(workspace: PathBuf, allow_private: bool) -> Self {
         Self {
+            workspace,
             allow_private,
             browser: BrowserManager::new(allow_private),
         }
@@ -34,27 +40,114 @@ impl McpServer {
         json!([
             {
                 "name": "web_fetch",
-                "description": "Fetch a public HTTP/HTTPS webpage (SSRF-protected) and convert HTML to clean Markdown.",
+                "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), and optional headless Chrome rendering for JS-heavy or blocked pages.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch" },
                         "max_chars": { "type": "integer", "description": "Maximum characters to return (default 20000)" },
-                        "raw": { "type": "boolean", "description": "Return raw text without HTML-to-Markdown conversion" }
+                        "raw": { "type": "boolean", "description": "Return raw text without HTML conversion" },
+                        "extract_mode": {
+                            "type": "string",
+                            "enum": ["readability", "markdown", "text"],
+                            "description": "Extraction mode: readability (default, main article text), markdown, or text"
+                        },
+                        "render": {
+                            "type": "string",
+                            "enum": ["auto", "off"],
+                            "description": "auto (default): render JS-heavy/blocked pages in headless Chrome; off: plain HTTP only"
+                        }
                     },
                     "required": ["url"]
                 }
             },
             {
                 "name": "web_search",
-                "description": "Search the web (uses Tavily/Brave/Serper when API keys are set, otherwise zero-key DuckDuckGo HTML search).",
+                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG or Agent Reach (`AGENT_REACH_URL`), then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine (including `agent_reach` or `agent_reach:<channel>`), and objective.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Search query" },
-                        "limit": { "type": "integer", "description": "Maximum results to return (1-20, default 5)" }
+                        "limit": { "type": "integer", "description": "Maximum results to return (1-20, default 5)" },
+                        "count": { "type": "integer", "description": "Alias for limit" },
+                        "lang": {
+                            "description": "BCP-47 language(s), e.g. \"en\" or [\"en\", \"zh-CN\"]",
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ]
+                        },
+                        "query_by_lang": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "Per-language queries keyed by BCP-47 tag, e.g. {\"zh\": \"人工智能 监管\"}"
+                        },
+                        "region": { "type": "string", "description": "ISO 3166-1 alpha-2 region, e.g. US, TW" },
+                        "since": { "type": "string", "description": "ISO date or span: 24h, 7d, 2w, 3m, 1y" },
+                        "category": {
+                            "type": "string",
+                            "enum": ["auto", "news", "general", "science", "it", "social"],
+                            "description": "Search category (auto defaults to news when recent/news-ish, else general)"
+                        },
+                        "search_engine": {
+                            "type": "string",
+                            "description": "Specific provider to try first (metasearch, gdelt, google_news_rss, searxng, agent_reach, agent_reach:<channel>, tavily, exa, brave, serper, you, keenable, perplexity, duckduckgo, bing_cdp, or all)"
+                        },
+                        "objective": {
+                            "type": "string",
+                            "description": "Optional ranking objective (1-3 sentences, max 1000 chars; sent to Keenable only)"
+                        }
                     },
                     "required": ["query"]
+                }
+            },
+            {
+                "name": "deep_search",
+                "description": "Multi-round web search + parallel polite page reading + reference chasing + same-origin site crawl. Saves full source pages and structured items.json (octos.research.items.v1) under research/<slug>/ in the workspace and returns a compact index (or JSON items with output=\"items\").",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Research query" },
+                        "depth": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Research depth: 1 (10 pages), 2 (default, 30 pages), 3 (50 pages)" },
+                        "max_results": { "type": "integer", "description": "Results per provider per round (default 8)" },
+                        "max_chars_per_page": { "type": "integer", "description": "Max characters saved per page (default 20000)" },
+                        "output": { "type": "string", "enum": ["index", "report", "items"], "description": "index/report (default) or items (structured JSON)" },
+                        "lang": {
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "BCP-47 language(s)"
+                        },
+                        "query_by_lang": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "region": { "type": "string" },
+                        "since": { "type": "string", "description": "ISO date or 24h/7d/2w/3m/1y" },
+                        "category": { "type": "string", "enum": ["auto", "news", "general", "science", "it", "social"] },
+                        "max_per_domain": { "type": "integer" },
+                        "domains_allow": { "type": "array", "items": { "type": "string" } },
+                        "domains_deny": { "type": "array", "items": { "type": "string" } },
+                        "render": { "type": "string", "enum": ["auto", "off"] },
+                        "search_engine": { "type": "string" },
+                        "objective": { "type": "string" },
+                        "output_dir": { "type": "string", "description": "Optional workspace-relative output directory" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "deep_crawl",
+                "description": "Recursively crawl a same-origin website via headless Chrome (CDP) with in-browser SSRF blocking, optional robots.txt, interstitial waits, and account-link skipping. Saves numbered markdown pages under crawl-<host>/ in the workspace and returns a sitemap with previews.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Seed http/https URL" },
+                        "max_depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Max BFS link depth (default 3)" },
+                        "max_pages": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max pages to crawl (default 50)" },
+                        "path_prefix": { "type": "string", "description": "Only follow links whose path starts with this prefix" },
+                        "include_html": { "type": "boolean", "description": "Save rendered HTML alongside markdown in _crawl_pages.json" },
+                        "output_dir": { "type": "string", "description": "Optional workspace-relative output directory" }
+                    },
+                    "required": ["url"]
                 }
             },
             {
@@ -102,7 +195,8 @@ impl McpServer {
                     },
                     "required": ["action"]
                 }
-            }
+            },
+            workflow::workflow_driver_definition()
         ])
     }
 
@@ -112,7 +206,6 @@ impl McpServer {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // JSON-RPC notifications have no `id` and expect no response.
         if id.is_none() || method.starts_with("notifications/") {
             return None;
         }
@@ -164,6 +257,18 @@ impl McpServer {
                 Ok(parsed) => text_result(run_search(parsed).await),
                 Err(e) => error_result(format!("invalid web_search arguments: {e}")),
             },
+            "deep_search" => match serde_json::from_value::<DeepSearchArgs>(args) {
+                Ok(parsed) => {
+                    text_result(run_deep_search(&self.workspace, parsed, self.allow_private).await)
+                }
+                Err(e) => error_result(format!("invalid deep_search arguments: {e}")),
+            },
+            "deep_crawl" => match serde_json::from_value::<DeepCrawlArgs>(args) {
+                Ok(parsed) => {
+                    text_result(run_deep_crawl(&self.workspace, parsed, self.allow_private).await)
+                }
+                Err(e) => error_result(format!("invalid deep_crawl arguments: {e}")),
+            },
             "browser_open" => match serde_json::from_value::<BrowserOpenArgs>(args) {
                 Ok(parsed) => text_result(self.browser.open(parsed).await),
                 Err(e) => error_result(format!("invalid browser_open arguments: {e}")),
@@ -189,6 +294,9 @@ impl McpServer {
                 Ok(parsed) => text_result(self.browser.act(parsed).await),
                 Err(e) => error_result(format!("invalid browser_act arguments: {e}")),
             },
+            "workflow_driver" => {
+                workflow::call_workflow_driver(&self.workspace, args, self.allow_private).await
+            }
             other => error_result(format!("unknown tool: {other}")),
         }
     }
@@ -200,7 +308,7 @@ fn text_result(res: Result<String>) -> Value {
             "content": [{ "type": "text", "text": text }],
             "isError": false
         }),
-        Err(e) => error_result(e.to_string()),
+        Err(e) => error_result(format!("{e:#}")),
     }
 }
 
@@ -275,7 +383,8 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_and_list_tools() {
-        let srv = McpServer::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let srv = McpServer::new(dir.path().to_path_buf(), false);
         let init = srv
             .handle_message(
                 json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
@@ -297,9 +406,12 @@ mod tests {
             vec![
                 "web_fetch",
                 "web_search",
+                "deep_search",
+                "deep_crawl",
                 "browser_open",
                 "browser_snapshot",
-                "browser_act"
+                "browser_act",
+                "workflow_driver"
             ]
         );
     }

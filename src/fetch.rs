@@ -1,15 +1,18 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, bail};
+use octos_research::reader::{self, Reader, ReaderConfig};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 
+use crate::browser;
 use crate::ssrf::check_url;
 
 const MAX_REDIRECTS: usize = 5;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 35 * 1024 * 1024;
 const DEFAULT_MAX_CHARS: usize = 20_000;
-const USER_AGENT: &str = "octos-web-tools/0.1 (+https://github.com/octos-org/octos-web-tools)";
 
 #[derive(Debug, Deserialize)]
 pub struct FetchArgs {
@@ -18,14 +21,98 @@ pub struct FetchArgs {
     pub max_chars: usize,
     #[serde(default)]
     pub raw: bool,
+    /// `readability` (default), `markdown`, or `text`.
+    #[serde(default)]
+    pub extract_mode: Option<String>,
+    /// `auto` (default): render JS/blocked pages in headless Chrome when plain HTTP has no main text. `off`: plain HTTP only.
+    #[serde(default)]
+    pub render: Option<String>,
 }
 
 fn default_max_chars() -> usize {
     DEFAULT_MAX_CHARS
 }
 
+/// Build the shared polite `octos_research::reader::Reader`.
+///
+/// Uses DNS-pinned SSRF checks on every hop, per-host spacing, 429/503 backoff,
+/// readability extraction with HTML-to-Markdown fallback, opt-in robots.txt, and
+/// headless-Chrome rendering when `render == true`.
+pub fn build_reader(render: bool, keep_html: bool, allow_private: bool) -> Reader {
+    let interval_ms = std::env::var("DEEP_SEARCH_HOST_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1000)
+        .clamp(200, 30_000);
+    let renderer: Option<reader::Renderer> = render.then(|| {
+        Arc::new(move |url: String| {
+            Box::pin(async move {
+                browser::render_page(&url, allow_private)
+                    .await
+                    .map_err(|e| e.to_string())
+            }) as reader::RenderFuture
+        }) as reader::Renderer
+    });
+    Reader::new(ReaderConfig {
+        host_interval: Duration::from_millis(interval_ms),
+        timeout: Duration::from_secs(15),
+        max_page_bytes: MAX_BODY_BYTES,
+        respect_robots: octos_research::respect_robots(|k| std::env::var(k).ok()),
+        keep_html,
+        fallback_text: Some(html_to_markdown),
+        renderer,
+        ..Default::default()
+    })
+}
+
 pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
-    run_fetch_with_policy(args, allow_private, allow_private).await
+    let max_chars = args.max_chars.clamp(256, 100_000);
+    let extract_mode = args
+        .extract_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "readability".to_string());
+    let render = !matches!(
+        args.render
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off" | "never" | "false" | "0")
+    );
+
+    // Local dev (`allow_private`) or explicit raw/markdown/text mode uses the direct
+    // hop-by-hop SSRF-checked fetch path.
+    if allow_private || args.raw || matches!(extract_mode.as_str(), "markdown" | "text") {
+        return run_fetch_with_policy(args, allow_private, allow_private).await;
+    }
+
+    // Standard public-web fetch: polite `octos_research::reader::Reader` with
+    // DNS pinning, per-host throttling, readability, and optional browser render.
+    let reader = build_reader(render, false, false);
+    let page = reader
+        .read(&args.url)
+        .await
+        .map_err(|e| eyre::eyre!("{e}"))?;
+
+    let mut header = format!("URL: {}\n", page.final_url);
+    if let Some(title) = page.meta.title.as_deref().filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Title: {title}\n"));
+    }
+    if let Some(source) = page.meta.site_name.as_deref().filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Source: {source}\n"));
+    }
+    if let Some(published) = page.meta.published.as_deref().filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Published: {published}\n"));
+    }
+    if let Some(lang) = page.meta.lang.as_deref().filter(|s| !s.is_empty()) {
+        header.push_str(&format!("Lang: {lang}\n"));
+    }
+    if page.rendered {
+        header.push_str("Rendered: browser\n");
+    }
+
+    let trimmed = truncate_chars(&page.text, max_chars);
+    Ok(format!("{header}\n{trimmed}"))
 }
 
 async fn run_fetch_with_policy(
@@ -36,7 +123,7 @@ async fn run_fetch_with_policy(
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(25))
-        .user_agent(USER_AGENT)
+        .user_agent(octos_research::USER_AGENT)
         .build()?;
 
     let mut current = check_url(&args.url, allow_initial_private).await?;
@@ -69,21 +156,42 @@ async fn run_fetch_with_policy(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let is_pdf = reader::is_pdf_response(&content_type, current.as_str());
+    let byte_cap = if is_pdf {
+        MAX_PDF_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let mut bytes = Vec::new();
     let mut stream = resp;
     while let Some(chunk) = stream.chunk().await? {
-        let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
+        let remaining = byte_cap.saturating_sub(bytes.len());
         if remaining == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
 
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let body = if !args.raw && (content_type.contains("html") || looks_like_html(&text)) {
-        html_to_markdown(&text)
+    let mode = args
+        .extract_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let body = if !args.raw && (is_pdf || bytes.starts_with(b"%PDF-")) {
+        reader::extract_pdf_bytes(bytes)
+            .await
+            .map_err(|e| eyre::eyre!("PDF extraction failed: {e}"))?
     } else {
-        text
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !args.raw && (content_type.contains("html") || looks_like_html(&text)) {
+            if mode == "text" {
+                octos_research::providers::html_to_text(&text)
+            } else {
+                html_to_markdown(&text)
+            }
+        } else {
+            text
+        }
     };
 
     let max_chars = args.max_chars.clamp(256, 100_000);
@@ -101,9 +209,11 @@ fn looks_like_html(s: &str) -> bool {
 
 pub fn html_to_markdown(html: &str) -> String {
     let converter = htmd::HtmlToMarkdown::builder()
-        .skip_tags(vec!["script", "style", "noscript", "svg"])
+        .skip_tags(vec!["script", "style", "noscript", "svg", "template"])
         .build();
-    let md = converter.convert(html).unwrap_or_else(|_| html.to_string());
+    let md = converter
+        .convert(html)
+        .unwrap_or_else(|_| octos_research::providers::html_to_text(html));
     collapse_blank_lines(&md)
 }
 
@@ -200,6 +310,8 @@ mod tests {
                 url: format!("http://{addr}/start"),
                 max_chars: 1024,
                 raw: true,
+                extract_mode: None,
+                render: None,
             },
             true,
             false,

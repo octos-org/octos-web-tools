@@ -1,9 +1,14 @@
 mod browser;
+mod crawl;
+mod deep_search;
 mod fetch;
 mod mcp;
 mod search;
 mod ssrf;
+mod workflow;
+mod workspace;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -13,12 +18,16 @@ use eyre::Result;
 #[command(
     name = "octos-web-tools",
     version,
-    about = "Standalone MCP server for browser automation, web fetch, and web search"
+    about = "Standalone MCP server for metasearch, deep research workflows, recursive crawling, web fetch, and browser automation"
 )]
 struct Cli {
     /// Serve HTTP JSON-RPC MCP on this address (e.g. 127.0.0.1:8093) instead of stdio
     #[arg(long, env = "OCTOS_WEB_TOOLS_HTTP")]
     http: Option<String>,
+
+    /// Workspace directory where research/ and crawl-*/ artifacts are confined
+    #[arg(long, env = "OCTOS_SESSION_WORKSPACE")]
+    workspace: Option<PathBuf>,
 
     /// Allow fetching localhost / private IPs (disabled by default for SSRF protection)
     #[arg(long, env = "OCTOS_WEB_ALLOW_PRIVATE", default_value_t = false)]
@@ -37,7 +46,8 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let server = Arc::new(mcp::McpServer::new(cli.allow_private));
+    let ws = workspace::resolve_workspace(cli.workspace);
+    let server = Arc::new(mcp::McpServer::new(ws, cli.allow_private));
 
     match cli.http {
         Some(bind) => mcp::serve_http(server, &bind).await,
