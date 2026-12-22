@@ -27,6 +27,9 @@ pub struct FetchArgs {
     /// `auto` (default): render JS/blocked pages in headless Chrome when plain HTTP has no main text. `off`: plain HTTP only.
     #[serde(default)]
     pub render: Option<String>,
+    /// Preferred subtitle language(s) for YouTube video URLs (e.g. `"en,zh-Hans"`).
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 fn default_max_chars() -> usize {
@@ -80,6 +83,17 @@ pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
         Some("off" | "never" | "false" | "0")
     );
 
+    // YouTube video URLs: fetch clean subtitles via Agent Reach when configured.
+    if !args.raw
+        && crate::youtube::is_youtube_video_url(&args.url)
+        && crate::youtube::configured_agent_reach_url().is_some()
+    {
+        let page = crate::youtube::fetch_transcript(&args.url, args.lang.as_deref())
+            .await
+            .map_err(|e| eyre::eyre!("{e}"))?;
+        return Ok(format_read_page(&page, max_chars));
+    }
+
     // Local dev (`allow_private`) or explicit raw/markdown/text mode uses the direct
     // hop-by-hop SSRF-checked fetch path.
     if allow_private || args.raw || matches!(extract_mode.as_str(), "markdown" | "text") {
@@ -94,6 +108,10 @@ pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
         .await
         .map_err(|e| eyre::eyre!("{e}"))?;
 
+    Ok(format_read_page(&page, max_chars))
+}
+
+fn format_read_page(page: &reader::ReadPage, max_chars: usize) -> String {
     let mut header = format!("URL: {}\n", page.final_url);
     if let Some(title) = page.meta.title.as_deref().filter(|s| !s.is_empty()) {
         header.push_str(&format!("Title: {title}\n"));
@@ -112,7 +130,7 @@ pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
     }
 
     let trimmed = truncate_chars(&page.text, max_chars);
-    Ok(format!("{header}\n{trimmed}"))
+    format!("{header}\n{trimmed}")
 }
 
 async fn run_fetch_with_policy(
@@ -312,6 +330,7 @@ mod tests {
                 raw: true,
                 extract_mode: None,
                 render: None,
+                lang: None,
             },
             true,
             false,
