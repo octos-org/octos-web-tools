@@ -39,10 +39,6 @@ const REDUCE_PROMPT_CHAR_BUDGET: usize = 140_000;
 const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
 
-const PLAN_MAX_OUTPUT_TOKENS: u32 = 4_096;
-const GAP_CHECK_MAX_OUTPUT_TOKENS: u32 = 1_536;
-const MAP_MAX_OUTPUT_TOKENS: u32 = 8_192;
-const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
 const GAP_FOLLOW_UP_MAX_PAGES: usize = 20;
 
 const GAP_CHECK_SYSTEM_PROMPT: &str = "\
@@ -1139,7 +1135,6 @@ fn build_gap_check_job(workspace_root: &Path, state: &WorkflowState, out_path: &
         "max_model_calls": 1,
         "fresh_session": true,
         "effort": "off",
-        "max_output_tokens": GAP_CHECK_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "gap_check:v1"
     })
@@ -1174,7 +1169,6 @@ fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
         "max_model_calls": 1,
         "fresh_session": true,
         "effort": "off",
-        "max_output_tokens": PLAN_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "plan:v1"
     })
@@ -1268,7 +1262,6 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
             "max_model_calls": 1,
             "fresh_session": true,
             "effort": "off",
-            "max_output_tokens": MAP_MAX_OUTPUT_TOKENS,
             "output_path": batch.output_path,
             "state_key": format!("map:{}", batch.id)
         });
@@ -1360,8 +1353,7 @@ fn build_reduce_job(
         "allowed_tools": [],
         "max_model_calls": 1,
         "fresh_session": true,
-        "effort": "medium",
-        "max_output_tokens": REDUCE_MAX_OUTPUT_TOKENS,
+        "effort": if attempt > 1 { "off" } else { "low" },
         "output_path": out_path,
         "state_key": format!("reduce:attempt-{attempt}")
     }))
@@ -1952,7 +1944,7 @@ mod tests {
         for job in map_jobs {
             assert_eq!(job["phase"], "map");
             assert_eq!(job["effort"], "off");
-            assert_eq!(job["max_output_tokens"], MAP_MAX_OUTPUT_TOKENS);
+            assert!(job.get("max_output_tokens").is_none());
             let out = job["output_path"].as_str().unwrap();
             workspace::write_atomic(dir.path(), out, b"Extracted fact [1] and [2].\n").unwrap();
         }
@@ -1971,8 +1963,8 @@ mod tests {
         .unwrap();
         let red1 = &n_red1["jobs"][0];
         assert_eq!(red1["phase"], "reduce");
-        assert_eq!(red1["effort"], "medium");
-        assert_eq!(red1["max_output_tokens"], REDUCE_MAX_OUTPUT_TOKENS);
+        assert_eq!(red1["effort"], "low");
+        assert!(red1.get("max_output_tokens").is_none());
         assert_eq!(red1["state_key"], "reduce:attempt-1");
         let red1_out = red1["output_path"].as_str().unwrap();
 
@@ -1999,6 +1991,7 @@ mod tests {
         assert_eq!(n_red2["done"], false);
         let red2 = &n_red2["jobs"][0];
         assert_eq!(red2["state_key"], "reduce:attempt-2");
+        assert_eq!(red2["effort"], "off");
         assert!(
             red2["prompt"]
                 .as_str()
