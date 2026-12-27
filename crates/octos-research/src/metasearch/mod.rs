@@ -628,10 +628,8 @@ impl Metasearch {
             }
         }
         let note = (req.category == "general" && self.general_is_thin(req)).then(|| {
-            "With results-page search off and no search key, the metasearch's general \
-             engines are Wikipedia and Wikidata. For web results, turn results-page search \
-             back on (unset OCTOS_ALLOW_SERP_SCRAPE), add a Brave Search key \
-             (BRAVE_API_KEY) or set a self-hosted SearXNG (SEARXNG_URL)."
+            "With results-page search off, local general metasearch covers Wikipedia and Wikidata; \
+             use self-hosted SearXNG/Agent Reach or unset OCTOS_ALLOW_SERP_SCRAPE for broader web hits."
                 .to_string()
         });
         SearchResponse {
@@ -1343,6 +1341,10 @@ pub fn results_match_query(query: &str, hits: &[SearchHit]) -> bool {
     if tokens.is_empty() {
         return true;
     }
+    // For multi-term queries (4+ extracted tokens/CJK bigrams), require at least two distinct
+    // token matches on a hit so a single generic word (e.g. "北京" -> Wikipedia's Beijing page)
+    // cannot slip a Bing anti-bot fallback past the filter.
+    let needed = if tokens.len() >= 4 { 2 } else { 1 };
     hits.iter().any(|h| {
         let hay = format!(
             "{} {} {}",
@@ -1350,7 +1352,7 @@ pub fn results_match_query(query: &str, hits: &[SearchHit]) -> bool {
             h.url.to_ascii_lowercase(),
             h.snippet.to_ascii_lowercase()
         );
-        tokens.iter().any(|t| hay.contains(t.as_str()))
+        tokens.iter().filter(|t| hay.contains(t.as_str())).count() >= needed
     })
 }
 
@@ -1389,6 +1391,29 @@ mod query_match_tests {
         assert!(results_match_query(
             "Frencken ASML lithography supplier",
             &real
+        ));
+
+        // Single generic CJK bigram overlap ("北京") on a multi-term query must not pass.
+        let cjk_fallback = vec![SearchHit {
+            title: "北京市 - 维基百科，自由的百科全书".into(),
+            url: "https://zh.wikipedia.org/wiki/Beijing".into(),
+            snippet: "北京市，简称京，中华人民共和国首都。".into(),
+            ..Default::default()
+        }];
+        assert!(!results_match_query(
+            "北京税务局 潘张欣 离岸信托 个人所得税 公告送达",
+            &cjk_fallback
+        ));
+
+        let cjk_real = vec![SearchHit {
+            title: "税务部门公告提醒潘张欣等人办理离岸信托个税申报".into(),
+            url: "https://www.news.cn/fortune/20261223/example.html".into(),
+            snippet: "北京市税务部门发布税务事项通知书，提醒办理离岸信托个人所得税申报。".into(),
+            ..Default::default()
+        }];
+        assert!(results_match_query(
+            "北京税务局 潘张欣 离岸信托 个人所得税 公告送达",
+            &cjk_real
         ));
     }
 }

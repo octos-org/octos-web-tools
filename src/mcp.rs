@@ -16,7 +16,9 @@ use crate::browser::{BrowserActArgs, BrowserManager, BrowserOpenArgs, BrowserSna
 use crate::crawl::{DeepCrawlArgs, run_deep_crawl};
 use crate::deep_search::{DeepSearchArgs, run_deep_search};
 use crate::fetch::{FetchArgs, run_fetch};
-use crate::search::{SearchArgs, run_search};
+use crate::search::{
+    SearchArgs, configured_search_engines, keenable_configured, run_search,
+};
 use crate::workflow;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -37,6 +39,104 @@ impl McpServer {
     }
 
     pub fn tool_definitions() -> Value {
+        let engines = configured_search_engines();
+        let engine_list = if engines.is_empty() {
+            "all".to_string()
+        } else {
+            format!("{}, or all", engines.join(", "))
+        };
+        let has_searxng = engines.iter().any(|e| e == "searxng");
+        let has_agent_reach = engines.iter().any(|e| e == "agent_reach");
+        let paid_active: Vec<&str> = engines
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.as_str(),
+                    "tavily" | "exa" | "brave" | "serper" | "you" | "keenable" | "perplexity"
+                )
+            })
+            .map(String::as_str)
+            .collect();
+        let mut search_sources = vec![
+            "key-less free metasearch (sandboxed OctoScript engines covering news, science, IT, social, and general web)".to_string(),
+        ];
+        if has_searxng {
+            search_sources.push("self-hosted SearXNG (`searxng`)".to_string());
+        }
+        if has_agent_reach {
+            search_sources.push(
+                "self-hosted Agent Reach (`agent_reach` / `agent_reach:<channel>`)".to_string(),
+            );
+        }
+        if !paid_active.is_empty() {
+            search_sources.push(format!("configured APIs ({})", paid_active.join(", ")));
+        }
+        let web_search_desc = format!(
+            "Search the web using configured providers: {}. Leave `search_engine` unset for automatic routing; only pass one of the configured engines ({engine_list}). Supports lang, query_by_lang, region, since, and category.",
+            search_sources.join(" + ")
+        );
+        let search_engine_desc = format!(
+            "Optional specific configured provider to try first ({engine_list}). Omit for automatic routing."
+        );
+        let mut web_search_props = json!({
+            "query": { "type": "string", "description": "Search query" },
+            "limit": { "type": "integer", "description": "Maximum results to return (1-20, default 5)" },
+            "count": { "type": "integer", "description": "Alias for limit" },
+            "lang": {
+                "description": "BCP-47 language(s), e.g. \"en\" or [\"en\", \"zh-CN\"]",
+                "anyOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                ]
+            },
+            "query_by_lang": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Per-language queries keyed by BCP-47 tag, e.g. {\"zh\": \"人工智能 监管\"}"
+            },
+            "region": { "type": "string", "description": "ISO 3166-1 alpha-2 region, e.g. US, TW" },
+            "since": { "type": "string", "description": "ISO date or span: 24h, 7d, 2w, 3m, 1y" },
+            "category": {
+                "type": "string",
+                "enum": ["auto", "news", "general", "science", "it", "social"],
+                "description": "Search category (auto defaults to news when recent/news-ish, else general)"
+            },
+            "search_engine": {
+                "type": "string",
+                "description": search_engine_desc
+            }
+        });
+        let mut deep_search_props = json!({
+            "query": { "type": "string", "description": "Research query" },
+            "depth": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Research depth: 1 (10 pages), 2 (default, 30 pages), 3 (50 pages)" },
+            "max_results": { "type": "integer", "description": "Results per provider per round (default 8)" },
+            "max_chars_per_page": { "type": "integer", "description": "Max characters saved per page (default 20000)" },
+            "output": { "type": "string", "enum": ["index", "report", "items"], "description": "index/report (default) or items (structured JSON)" },
+            "lang": {
+                "anyOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                ],
+                "description": "BCP-47 language(s)"
+            },
+            "query_by_lang": { "type": "object", "additionalProperties": { "type": "string" } },
+            "region": { "type": "string" },
+            "since": { "type": "string", "description": "ISO date or 24h/7d/2w/3m/1y" },
+            "category": { "type": "string", "enum": ["auto", "news", "general", "science", "it", "social"] },
+            "max_per_domain": { "type": "integer" },
+            "domains_allow": { "type": "array", "items": { "type": "string" } },
+            "domains_deny": { "type": "array", "items": { "type": "string" } },
+            "render": { "type": "string", "enum": ["auto", "off"] },
+            "search_engine": { "type": "string", "description": format!("Optional configured provider ({engine_list})") },
+            "output_dir": { "type": "string", "description": "Optional workspace-relative output directory" }
+        });
+        if keenable_configured() {
+            web_search_props["objective"] = json!({
+                "type": "string",
+                "description": "Optional ranking objective (1-3 sentences, max 1000 chars; sent to Keenable only)"
+            });
+            deep_search_props["objective"] = json!({ "type": "string" });
+        }
         json!([
             {
                 "name": "web_fetch",
@@ -63,41 +163,10 @@ impl McpServer {
             },
             {
                 "name": "web_search",
-                "description": "Search the web: key-less metasearch (18 sandboxed OctoScript engines covering news, science, IT, social, and general web) first, then self-hosted SearXNG or Agent Reach (`AGENT_REACH_URL`), then keyed APIs (Tavily, Exa, Brave, Serper, You.com, Keenable, Perplexity) with quota rotation. Supports lang, query_by_lang, region, since, category, search_engine (including `agent_reach` or `agent_reach:<channel>`), and objective.",
+                "description": web_search_desc,
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Search query" },
-                        "limit": { "type": "integer", "description": "Maximum results to return (1-20, default 5)" },
-                        "count": { "type": "integer", "description": "Alias for limit" },
-                        "lang": {
-                            "description": "BCP-47 language(s), e.g. \"en\" or [\"en\", \"zh-CN\"]",
-                            "anyOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
-                            ]
-                        },
-                        "query_by_lang": {
-                            "type": "object",
-                            "additionalProperties": { "type": "string" },
-                            "description": "Per-language queries keyed by BCP-47 tag, e.g. {\"zh\": \"人工智能 监管\"}"
-                        },
-                        "region": { "type": "string", "description": "ISO 3166-1 alpha-2 region, e.g. US, TW" },
-                        "since": { "type": "string", "description": "ISO date or span: 24h, 7d, 2w, 3m, 1y" },
-                        "category": {
-                            "type": "string",
-                            "enum": ["auto", "news", "general", "science", "it", "social"],
-                            "description": "Search category (auto defaults to news when recent/news-ish, else general)"
-                        },
-                        "search_engine": {
-                            "type": "string",
-                            "description": "Specific provider to try first (metasearch, gdelt, google_news_rss, searxng, agent_reach, agent_reach:<channel>, tavily, exa, brave, serper, you, keenable, perplexity, duckduckgo, bing_cdp, or all)"
-                        },
-                        "objective": {
-                            "type": "string",
-                            "description": "Optional ranking objective (1-3 sentences, max 1000 chars; sent to Keenable only)"
-                        }
-                    },
+                    "properties": web_search_props,
                     "required": ["query"]
                 }
             },
@@ -106,31 +175,7 @@ impl McpServer {
                 "description": "Multi-round web search + parallel polite page reading + reference chasing + same-origin site crawl. Saves full source pages and structured items.json (octos.research.items.v1) under research/<slug>/ in the workspace and returns a compact index (or JSON items with output=\"items\").",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Research query" },
-                        "depth": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Research depth: 1 (10 pages), 2 (default, 30 pages), 3 (50 pages)" },
-                        "max_results": { "type": "integer", "description": "Results per provider per round (default 8)" },
-                        "max_chars_per_page": { "type": "integer", "description": "Max characters saved per page (default 20000)" },
-                        "output": { "type": "string", "enum": ["index", "report", "items"], "description": "index/report (default) or items (structured JSON)" },
-                        "lang": {
-                            "anyOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
-                            ],
-                            "description": "BCP-47 language(s)"
-                        },
-                        "query_by_lang": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "region": { "type": "string" },
-                        "since": { "type": "string", "description": "ISO date or 24h/7d/2w/3m/1y" },
-                        "category": { "type": "string", "enum": ["auto", "news", "general", "science", "it", "social"] },
-                        "max_per_domain": { "type": "integer" },
-                        "domains_allow": { "type": "array", "items": { "type": "string" } },
-                        "domains_deny": { "type": "array", "items": { "type": "string" } },
-                        "render": { "type": "string", "enum": ["auto", "off"] },
-                        "search_engine": { "type": "string" },
-                        "objective": { "type": "string" },
-                        "output_dir": { "type": "string", "description": "Optional workspace-relative output directory" }
-                    },
+                    "properties": deep_search_props,
                     "required": ["query"]
                 }
             },
@@ -414,5 +459,23 @@ mod tests {
                 "workflow_driver"
             ]
         );
+        let ws_tool = tools.iter().find(|t| t["name"] == "web_search").unwrap();
+        let ws_desc = ws_tool["description"].as_str().unwrap().to_ascii_lowercase();
+        let engine_desc = ws_tool["inputSchema"]["properties"]["search_engine"]["description"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        for (name, env_key) in [
+            ("serper", "SERPER_API_KEY"),
+            ("tavily", "TAVILY_API_KEY"),
+            ("exa", "EXA_API_KEY"),
+            ("perplexity", "PERPLEXITY_API_KEY"),
+            ("keenable", "KEENABLE_API_KEY"),
+        ] {
+            if std::env::var(env_key).ok().as_deref().unwrap_or("").trim().is_empty() {
+                assert!(!ws_desc.contains(name), "unconfigured {name} leaked into web_search description");
+                assert!(!engine_desc.contains(name), "unconfigured {name} leaked into search_engine description");
+            }
+        }
     }
 }
