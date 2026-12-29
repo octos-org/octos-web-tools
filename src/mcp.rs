@@ -139,6 +139,10 @@ impl McpServer {
             {
                 "name": "web_fetch",
                 "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), and optional headless Chrome rendering for JS-heavy or blocked pages.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -162,6 +166,10 @@ impl McpServer {
             {
                 "name": "web_search",
                 "description": web_search_desc,
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": web_search_props,
@@ -458,6 +466,11 @@ mod tests {
             ]
         );
         let ws_tool = tools.iter().find(|t| t["name"] == "web_search").unwrap();
+        let wf_tool = tools.iter().find(|t| t["name"] == "web_fetch").unwrap();
+        assert_eq!(ws_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(ws_tool["annotations"]["destructiveHint"], false);
+        assert_eq!(wf_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(wf_tool["annotations"]["destructiveHint"], false);
         let ws_desc = ws_tool["description"]
             .as_str()
             .unwrap()
