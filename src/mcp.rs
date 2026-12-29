@@ -16,9 +16,7 @@ use crate::browser::{BrowserActArgs, BrowserManager, BrowserOpenArgs, BrowserSna
 use crate::crawl::{DeepCrawlArgs, run_deep_crawl};
 use crate::deep_search::{DeepSearchArgs, run_deep_search};
 use crate::fetch::{FetchArgs, run_fetch};
-use crate::search::{
-    SearchArgs, configured_search_engines, keenable_configured, run_search,
-};
+use crate::search::{SearchArgs, configured_search_engines, keenable_configured, run_search};
 use crate::workflow;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -460,7 +458,10 @@ mod tests {
             ]
         );
         let ws_tool = tools.iter().find(|t| t["name"] == "web_search").unwrap();
-        let ws_desc = ws_tool["description"].as_str().unwrap().to_ascii_lowercase();
+        let ws_desc = ws_tool["description"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase();
         let engine_desc = ws_tool["inputSchema"]["properties"]["search_engine"]["description"]
             .as_str()
             .unwrap()
@@ -472,9 +473,21 @@ mod tests {
             ("perplexity", "PERPLEXITY_API_KEY"),
             ("keenable", "KEENABLE_API_KEY"),
         ] {
-            if std::env::var(env_key).ok().as_deref().unwrap_or("").trim().is_empty() {
-                assert!(!ws_desc.contains(name), "unconfigured {name} leaked into web_search description");
-                assert!(!engine_desc.contains(name), "unconfigured {name} leaked into search_engine description");
+            if std::env::var(env_key)
+                .ok()
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                assert!(
+                    !ws_desc.contains(name),
+                    "unconfigured {name} leaked into web_search description"
+                );
+                assert!(
+                    !engine_desc.contains(name),
+                    "unconfigured {name} leaked into search_engine description"
+                );
             }
         }
     }

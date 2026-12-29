@@ -445,6 +445,7 @@ pub async fn search_round(
                     p.id(),
                     octos_research::SERP_SCRAPE_ENV
                 ));
+                return out;
             }
             Some((p, _)) if !is_provider_configured(p) => {
                 out.notes.push(format!(
@@ -464,11 +465,17 @@ pub async fn search_round(
                     &mut out,
                 )
                 .await;
-                if !out.hits.is_empty() || !out.answer.is_empty() {
-                    return out;
+                if out.hits.is_empty() && out.answer.is_empty() && out.errors.is_empty() {
+                    out.notes.push(format!(
+                        "explicit search_engine `{id}` returned no results (no fallback to other providers)."
+                    ));
                 }
+                return out;
             }
-            None => out.errors.push(format!("unknown search_engine `{id}`")),
+            None => {
+                out.errors.push(format!("unknown search_engine `{id}`"));
+                return out;
+            }
         }
     }
 
@@ -1487,5 +1494,43 @@ mod tests {
         }
         assert!(engines.iter().any(|e| e == "gdelt"));
         assert!(engines.iter().any(|e| e == "google_news_rss"));
+    }
+
+    #[tokio::test]
+    async fn explicit_engine_error_or_empty_never_switches_to_other_providers() {
+        let make_opts = |allow_serp: bool| SearchOptions {
+            filters: Filters::new(Vec::new(), None, Vec::new(), Vec::new(), None).unwrap(),
+            query_by_lang: BTreeMap::new(),
+            region: None,
+            category: Category::Auto,
+            allow_serp_scrape: allow_serp,
+            now: Utc::now(),
+        };
+        let opts = make_opts(true);
+        // Unknown explicit engine must return an error without falling through to metasearch/searxng.
+        let unknown = search_round(&opts, Some("nonexistent_engine"), "rust", None, 3, None).await;
+        assert!(unknown.tried.is_empty());
+        assert!(unknown.hits.is_empty());
+        assert!(
+            unknown
+                .errors
+                .iter()
+                .any(|e| e.contains("unknown search_engine"))
+        );
+
+        // Disabled explicit SERP engine must also return immediately without falling through.
+        let no_serp = make_opts(false);
+        let disabled = search_round(&no_serp, Some("duckduckgo"), "rust", None, 3, None).await;
+        assert!(disabled.tried.is_empty());
+        assert!(disabled.hits.is_empty());
+        assert!(disabled.errors.iter().any(|e| e.contains("disabled")));
+
+        // Configured explicit `agent_reach` in cooldown must NEVER fall through to `searxng` or `metasearch`.
+        set_agent_reach_cooldown(Duration::from_secs(5));
+        if is_provider_configured(Provider::AgentReach) {
+            let ar = search_round(&opts, Some("agent_reach"), "rust", None, 3, None).await;
+            assert!(!ar.tried.iter().any(|p| p == "searxng" || p == "metasearch"));
+        }
+        set_agent_reach_cooldown(Duration::from_secs(0));
     }
 }

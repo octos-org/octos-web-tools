@@ -42,10 +42,10 @@ const MAX_SOURCE_FILES: usize = 50;
 const GAP_FOLLOW_UP_MAX_PAGES: usize = 20;
 
 const GAP_CHECK_SYSTEM_PROMPT: &str = "\
-You are a research gap analyst auditing first-round extracted findings against a user's research \
-question. Identify ONLY concrete missing facts, quantitative metrics, primary filings, \
-ownership/M&A history, specific product/supplier relationships, or truncated/disputed claims \
-that are NOT yet verified in the extracted findings. \
+Audit the first-round findings against the user's research question and stated focus. \
+Identify only gaps that materially affect a requested conclusion, including disputed claims \
+or insufficient source quality. Request a primary source when the current support is weak. \
+Respect the requested audience and scope. Ignore optional lines of inquiry. \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"gaps\": [\"missing item 1\"], \"follow_up_queries\": [\"targeted query 1\", \"targeted query 2\"]}\n\
 Rules: emit at most 4 high-precision, non-overlapping follow-up search queries (prefer native \
@@ -84,22 +84,23 @@ numbered source material provided. Rules:\n\
 (1) Every sentence that states a fact, figure, date, quote, cause or consequence MUST end with \
 one or more `[N]` citations to the sources that support it. If no source supports a sentence, \
 do not write it.\n\
-(2) Write about the topic, not about the sources. The only place for coverage gaps is the final \
-Gaps line.\n\
+(2) Focus on the question at the requested depth. In the final Gaps line mention only \
+limitations that change how the reader should interpret an answer they requested. \
+Omit speculative follow-up tasks, unrelated metrics and wish lists of possible sources.\n\
 (3) Use only the provided material; add nothing from memory.\n\
-(4) Scale depth to the corpus: for comprehensive multi-batch research, organize `## Synthesis` \
-into clear `###` subsections (never extra `##` headings) with detailed markdown comparison tables \
-covering every dimension asked in the question.\n\
+(4) Write the deliverable itself. Follow the requested audience, language, length and format \
+in the question and focus. A short request needs a concise answer even when many sources were \
+collected. Use `###` subsections or comparison tables only when they help the reader.\n\
 (5) When sources disagree, say so and cite each side.\n\
-(6) Write in the language of the question.\n\
+(6) Unless explicitly requested otherwise, write in the language of the question.\n\
 (7) Finish every sentence. Output exactly three top-level `##` sections, in this order:\n\n\
 ## Headline\n\
-<one-line answer, no citations>\n\n\
+<brief answer in the language of the question. State the main finding on one line.>\n\n\
 ## Confidence\n\
 <a number from 0.0 to 1.0 reflecting source agreement and depth>\n\n\
 ## Synthesis\n\
-<structured cited prose with ### subsections and markdown tables>\n\
-Gaps: <one line naming what the sources do not cover, or \"none\"; keep the English word \
+<cited answer in the requested style>\n\
+Gaps: <one line naming any material unresolved limitation, or \"none\". Keep the English word \
 \"Gaps:\" whatever the language>";
 
 const RESEARCHER_SYSTEM_PROMPT: &str = "\
@@ -1121,7 +1122,7 @@ fn build_gap_check_job(workspace_root: &Path, state: &WorkflowState, out_path: &
     }
 
     prompt.push_str(
-        "Identify concrete missing facts/dimensions/filings and output up to 4 targeted follow-up search queries as JSON.",
+        "Which requested conclusions still lack support? Return targeted queries for those gaps as JSON, or empty arrays when the question is covered.",
     );
 
     json!({
@@ -1409,22 +1410,25 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
     if let Some(corpus) = &state.corpus {
         source_count = corpus.sources.len();
         rounds = corpus.queries_used.len();
-        report.push_str(&format!("## Sources ({source_count})\n\n"));
-        for s in &corpus.sources {
-            report.push_str(&format!("### Source [{}]: {}\n", s.index, s.url));
-            if let Some(f) = &s.file {
-                report.push_str(&format!("_Full content: `{f}`_\n\n"));
-            } else {
-                report.push_str("_Headline only._\n\n");
+        // The full corpus and search history remain in the research workspace.
+        // Keep the public report and the parent's citation numbers in sync.
+        let mut sources = corpus
+            .sources
+            .iter()
+            .filter(|s| cited.contains(&s.index))
+            .peekable();
+        if sources.peek().is_some() {
+            report.push_str("## Sources\n\n");
+            for source in sources {
+                let note = if source.headline_only {
+                    " (headline only)"
+                } else {
+                    ""
+                };
+                report.push_str(&format!("- [{}] <{}>{note}\n", source.index, source.url));
             }
-            report.push_str(&s.preview);
-            report.push_str("\n\n---\n\n");
+            report.push('\n');
         }
-        report.push_str("## Search Queries Used\n\n");
-        for (i, q) in corpus.queries_used.iter().enumerate() {
-            report.push_str(&format!("{}. {q}\n", i + 1));
-        }
-        report.push('\n');
 
         // Update `items.json` with citation flags, report path, and diagnostics.
         if let Ok(full_items) =
@@ -1453,7 +1457,6 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
         report.push('\n');
     }
 
-    report.push_str(&format!("\n---\nReport saved to: {}\n", state.deliverable));
     workspace::write_atomic(workspace_root, &state.deliverable, report.as_bytes())?;
 
     let status = if draft.truncated.is_some() {
@@ -1461,6 +1464,20 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
     } else {
         "ok"
     };
+    // The parent can use the same research for a reply or for further work.
+    // Preserve the report's numbering without repeating the entire corpus.
+    let references: Vec<_> = state
+        .corpus
+        .iter()
+        .flat_map(|corpus| &corpus.sources)
+        .filter(|s| cited.contains(&s.index))
+        .map(|s| {
+            json!({
+                "index": s.index, "title": s.title, "url": s.url,
+                "headline_only": s.headline_only,
+            })
+        })
+        .collect();
     Ok(json!({
         "status": status,
         "deliverable": state.deliverable,
@@ -1472,7 +1489,11 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
         "rounds": rounds,
         "attempts": draft.attempts,
         "uncited_flagged": draft.uncited_flagged,
-        "diagnostics": state.diagnostics
+        "diagnostics": state.diagnostics,
+        "synthesis": {
+            "text": draft.synthesis,
+            "references": references
+        }
     }))
 }
 
@@ -1884,9 +1905,21 @@ mod tests {
         .unwrap();
         assert_eq!(fin["status"], "ok");
         assert_eq!(fin["cited_count"], 1);
+        assert!(fin.get("final_answer").is_none());
         let report = std::fs::read_to_string(dir.path().join("research/demo/final.md")).unwrap();
         assert!(report.contains("Rust usage grew 35% in 2026 [1]."));
-        assert!(report.contains("https://example.com/a"));
+        assert!(report.contains("[1] <https://example.com/a>"));
+        assert!(!report.contains("Rust 2026 grew 35%."));
+        assert!(
+            fin["synthesis"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("2026 [1]")
+        );
+        let references = fin["synthesis"]["references"].as_array().unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0]["index"], 1);
+        assert_eq!(references[0]["url"], "https://example.com/a");
     }
 
     #[tokio::test]

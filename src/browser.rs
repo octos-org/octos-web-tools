@@ -24,7 +24,67 @@ use crate::fetch::truncate_chars;
 use crate::ssrf::check_url;
 
 const DEFAULT_SESSION: &str = "default";
-const RENDER_BOUND: Duration = Duration::from_secs(45);
+const DEFAULT_RENDER_BOUND_SECS: u64 = 18;
+
+fn render_bound() -> Duration {
+    let secs = std::env::var("DEEP_SEARCH_RENDER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RENDER_BOUND_SECS)
+        .clamp(5, 60);
+    Duration::from_secs(secs)
+}
+
+struct RenderRuntime {
+    browser: Browser,
+    _handler_task: tokio::task::JoinHandle<()>,
+    _temp_dir: tempfile::TempDir,
+}
+
+fn render_runtime() -> &'static Mutex<Option<RenderRuntime>> {
+    static RUNTIME: OnceLock<Mutex<Option<RenderRuntime>>> = OnceLock::new();
+    RUNTIME.get_or_init(|| Mutex::new(None))
+}
+
+async fn launch_render_runtime() -> Result<RenderRuntime> {
+    let executable = detect_browser_executable()
+        .ok_or_else(|| eyre::eyre!("no Chrome/Chromium executable detected"))?;
+    let (config, temp_dir) = headless_browser_config(&executable, "octos-research-render-")?;
+    let (browser, mut handler) = Browser::launch(config)
+        .await
+        .map_err(|e| eyre::eyre!("failed to launch Chrome: {e}"))?;
+    let handler_task = tokio::spawn(async move {
+        while let Some(ev) = handler.next().await {
+            if ev.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(RenderRuntime {
+        browser,
+        _handler_task: handler_task,
+        _temp_dir: temp_dir,
+    })
+}
+
+async fn open_render_tab() -> Result<Page> {
+    let mut guard = render_runtime().lock().await;
+    if let Some(rt) = guard.as_ref()
+        && let Ok(page) = rt.browser.new_page("about:blank").await
+    {
+        return Ok(page);
+    }
+    // Launch on first use or recover if the pooled headless browser exited.
+    *guard = None;
+    let rt = launch_render_runtime().await?;
+    let page = rt
+        .browser
+        .new_page("about:blank")
+        .await
+        .map_err(|e| eyre::eyre!("failed to open page: {e}"))?;
+    *guard = Some(rt);
+    Ok(page)
+}
 
 /// Env vars stripped when launching headless Chrome.
 const BLOCKED_BROWSER_ENV_VARS: &[&str] = &[
@@ -309,11 +369,12 @@ pub async fn set_identifiable_user_agent(page: &Page) {
         .await;
 }
 
-/// Render a single page in headless Chrome for `octos_research::reader::Reader`.
+/// Render a single page in a fresh tab of the pooled headless Chrome instance
+/// for `octos_research::reader::Reader`.
 ///
-/// No automation hiding: honest UA, in-browser CDP `Fetch` SSRF blocking,
-/// self-clearing interstitial wait (~10s), and navigation chain returned so
-/// `Reader` re-validates every hop before accepting HTML.
+/// Reuses one persistent headless browser across concurrent tabs (bounded by
+/// `browser_semaphore`) instead of cold-launching Chrome per URL, while keeping
+/// honest UA, per-tab CDP `Fetch` SSRF blocking, and guaranteed tab cleanup.
 pub async fn render_page(
     url: &str,
     allow_private: bool,
@@ -322,83 +383,69 @@ pub async fn render_page(
         .acquire()
         .await
         .map_err(|e| eyre::eyre!("browser semaphore closed: {e}"))?;
-    let executable = detect_browser_executable()
-        .ok_or_else(|| eyre::eyre!("no Chrome/Chromium executable detected"))?;
-    let (config, _temp_dir) = headless_browser_config(&executable, "octos-research-render-")?;
+    let bound = render_bound();
+    let page = tokio::time::timeout(bound, open_render_tab())
+        .await
+        .map_err(|_| eyre::eyre!("render_timeout: browser launch timed out"))??;
 
-    let fut = async {
-        let (mut browser, mut handler) = Browser::launch(config)
-            .await
-            .map_err(|e| eyre::eyre!("failed to launch Chrome: {e}"))?;
-        let handler_task = tokio::spawn(async move {
-            while let Some(ev) = handler.next().await {
-                if ev.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let outcome = async {
-            let page = browser
-                .new_page("about:blank")
-                .await
-                .map_err(|e| eyre::eyre!("failed to open page: {e}"))?;
-            set_identifiable_user_agent(&page).await;
-            let interception = attach_page_interception(&page, allow_private).await?;
-
-            page.goto(url)
-                .await
-                .map_err(|e| eyre::eyre!("navigation failed: {e}"))?;
-            let _ = page.wait_for_navigation().await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-
-            let mut html = page
-                .content()
-                .await
-                .map_err(|e| eyre::eyre!("failed to read HTML: {e}"))?;
-            for _ in 0..5 {
-                if !octos_research::access::is_interstitial(&html) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Ok(h) = page.content().await {
-                    html = h;
-                }
-            }
-            let final_url = page
-                .url()
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| url.to_string());
-            let navigations = interception.take_navigations();
-            let blocked_documents = interception.take_blocked_documents();
-            interception.abort();
-            Ok::<_, eyre::Report>((final_url, html, navigations, blocked_documents))
+    set_identifiable_user_agent(&page).await;
+    let interception = match attach_page_interception(&page, allow_private).await {
+        Ok(i) => i,
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), page.close()).await;
+            return Err(err);
         }
-        .await;
-
-        let _ = browser.close().await;
-        handler_task.abort();
-
-        let (final_url, html, navigations, blocked_documents) = outcome?;
-        if let Some(b) = blocked_documents.first() {
-            bail!("ssrf_blocked: page tried to navigate to {b}");
-        }
-        if final_url.starts_with("chrome-error:") {
-            bail!("browser error page (navigation failed or was refused)");
-        }
-        Ok(octos_research::reader::Rendered {
-            final_url,
-            html,
-            navigations,
-            status: None,
-        })
     };
 
-    tokio::time::timeout(RENDER_BOUND, fut)
-        .await
-        .map_err(|_| eyre::eyre!("render_timeout: browser render timed out"))?
+    let nav_res = tokio::time::timeout(bound, async {
+        page.goto(url)
+            .await
+            .map_err(|e| eyre::eyre!("navigation failed: {e}"))?;
+        let _ = page.wait_for_navigation().await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let mut html = page
+            .content()
+            .await
+            .map_err(|e| eyre::eyre!("failed to read HTML: {e}"))?;
+        for _ in 0..3 {
+            if !octos_research::access::is_interstitial(&html) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Ok(h) = page.content().await {
+                html = h;
+            }
+        }
+        let final_url = page
+            .url()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| url.to_string());
+        Ok::<_, eyre::Report>((final_url, html))
+    })
+    .await;
+
+    let navigations = interception.take_navigations();
+    let blocked_documents = interception.take_blocked_documents();
+    interception.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(3), page.close()).await;
+
+    let (final_url, html) =
+        nav_res.map_err(|_| eyre::eyre!("render_timeout: browser render timed out"))??;
+    if let Some(b) = blocked_documents.first() {
+        bail!("ssrf_blocked: page tried to navigate to {b}");
+    }
+    if final_url.starts_with("chrome-error:") {
+        bail!("browser error page (navigation failed or was refused)");
+    }
+    Ok(octos_research::reader::Rendered {
+        final_url,
+        html,
+        navigations,
+        status: None,
+    })
 }
 
 impl BrowserManager {
