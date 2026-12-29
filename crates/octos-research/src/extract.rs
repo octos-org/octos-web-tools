@@ -51,7 +51,10 @@ pub fn extract(html: &str, page_url: &str) -> Extracted {
         ..Default::default()
     };
     let mut out = Extracted::default();
+    let mut dateline = None;
     if let Ok(mut r) = Readability::new(html, Some(page_url), Some(cfg)) {
+        // Readability removes the headline and its byline during parsing.
+        dateline = article_dateline(&r);
         match r.parse() {
             Ok(article) => {
                 out.text = tidy_text(&article.text_content);
@@ -75,7 +78,7 @@ pub fn extract(html: &str, page_url: &str) -> Extracted {
         out.meta.lang = html_lang(html);
     }
     if out.meta.published.is_none() {
-        out.meta.published = meta_published(html);
+        out.meta.published = publication_meta(html).or(dateline);
     }
     if out.meta.title.is_none() {
         out.meta.title = title_tag(html);
@@ -179,10 +182,16 @@ pub fn canonical_link(html: &str, page_url: &str) -> Option<String> {
     Some(resolved.to_string())
 }
 
-/// Publication date from common `<meta>` names and `<time datetime>`.
+/// Publication date from page metadata or the article's own dateline.
 pub fn meta_published(html: &str) -> Option<String> {
+    publication_meta(html).or_else(|| {
+        let reader = Readability::new(html, None, None).ok()?;
+        article_dateline(&reader)
+    })
+}
+
+fn publication_meta(html: &str) -> Option<String> {
     static META: OnceLock<Regex> = OnceLock::new();
-    static TIME: OnceLock<Regex> = OnceLock::new();
     const KEYS: &[&str] = &[
         "article:published_time",
         "og:published_time",
@@ -212,9 +221,36 @@ pub fn meta_published(html: &str) -> Option<String> {
             }
         }
     }
-    re(&TIME, r"(?is)<time\b[^>]*>")
-        .find_iter(html)
-        .find_map(|m| attr_value(m.as_str(), "datetime").and_then(|d| date::to_iso(&d)))
+    None
+}
+
+fn article_dateline(reader: &Readability) -> Option<String> {
+    // A date in a linked recommendation can be newer than the article itself.
+    // A plain text date is only a candidate before the headline, never in prose.
+    let article = reader.doc.select_single("article:has(h1)");
+    let lead = article.select_single("p, header span, h1");
+    if lead.is("p, span") && !lead.is("a *, aside *, footer *, nav *") {
+        let text = lead.text();
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(text.trim(), "%B %e, %Y") {
+            return Some(date.to_string());
+        }
+    }
+    let times = if article.is_empty() {
+        reader.doc.select("time[datetime]")
+    } else {
+        article.select("time[datetime]")
+    };
+    times.nodes().iter().find_map(|node| {
+        if node.ancestors_it(None).any(|parent| {
+            matches!(
+                parent.node_name().as_deref(),
+                Some("a" | "aside" | "footer" | "nav")
+            )
+        }) {
+            return None;
+        }
+        date::to_iso(&node.attr("datetime")?)
+    })
 }
 
 fn title_tag(html: &str) -> Option<String> {
@@ -227,4 +263,51 @@ fn title_tag(html: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn article_dateline_precedes_related_links() {
+        let html = r#"<article>
+            <div><p>March 31, 2026</p><a href="/company">Company</a></div>
+            <div><h1>Funding update</h1></div>
+            <p>The company announced its new financing round.</p>
+            <a href="/another"><time dateTime="2026-12-15T06:00">Dec 15</time></a>
+        </article>"#;
+        let page = extract(html, "https://example.com/funding");
+        assert_eq!(page.meta.published.as_deref(), Some("2026-03-31"));
+        assert_eq!(meta_published(html).as_deref(), Some("2026-03-31"));
+    }
+
+    #[test]
+    fn article_header_may_place_the_dateline_in_a_span() {
+        let html = r#"<article><header>
+            <span>September 29, 2026</span><h1>Conference</h1>
+        </header><a href="/later"><time datetime="2026-12-21"></time></a></article>"#;
+        assert_eq!(meta_published(html).as_deref(), Some("2026-09-29"));
+    }
+
+    #[test]
+    fn recommendation_dates_do_not_date_an_undated_article() {
+        let html = r#"<article><h1>Market update</h1><p>June 1, 2026</p>
+            <aside><time datetime="2026-06-10"></time></aside>
+            <a href="/news"><time datetime="2026-07-09"></time></a>
+        </article><time datetime="2026-08-01"></time>"#;
+        assert_eq!(meta_published(html), None);
+    }
+
+    #[test]
+    fn explicit_publication_date_and_standalone_time_still_work() {
+        let html = r#"<meta property="article:published_time" content="2026-01-01">
+            <article><p>April 29, 2026</p><h1>Update</h1></article>"#;
+        assert_eq!(meta_published(html).as_deref(), Some("2026-01-01"));
+        let time = r#"<time datetime="2026-10-23T14:30:00Z">Oct 23</time>"#;
+        assert_eq!(
+            meta_published(time).as_deref(),
+            Some("2026-10-23T14:30:00Z")
+        );
+    }
 }

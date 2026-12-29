@@ -39,22 +39,21 @@ const REDUCE_PROMPT_CHAR_BUDGET: usize = 140_000;
 const TOTAL_CHAR_LIMIT: usize = 400_000;
 const MAX_SOURCE_FILES: usize = 50;
 
-const PLAN_MAX_OUTPUT_TOKENS: u32 = 4_096;
-const GAP_CHECK_MAX_OUTPUT_TOKENS: u32 = 1_536;
-const MAP_MAX_OUTPUT_TOKENS: u32 = 8_192;
-const REDUCE_MAX_OUTPUT_TOKENS: u32 = 16_384;
 const GAP_FOLLOW_UP_MAX_PAGES: usize = 20;
 
 const GAP_CHECK_SYSTEM_PROMPT: &str = "\
-You are a research gap analyst auditing first-round extracted findings against a user's research \
-question. Identify ONLY concrete missing facts, quantitative metrics, primary filings, \
-ownership/M&A history, specific product/supplier relationships, or truncated/disputed claims \
-that are NOT yet verified in the extracted findings. \
+Audit the first-round findings against the user's research question and stated focus. \
+Identify only gaps that materially affect a requested conclusion, including disputed claims \
+or insufficient source quality. Request a primary source when the current support is weak. \
+Respect the requested audience and scope. Ignore optional lines of inquiry. \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"gaps\": [\"missing item 1\"], \"follow_up_queries\": [\"targeted query 1\", \"targeted query 2\"]}\n\
-Rules: emit at most 4 high-precision, non-overlapping follow-up search queries (prefer native \
-English or local-language primary-source terms when researching international companies, e.g. \
-annual report PDF, acquisition offer, financial results). If coverage is already complete, \
+Rules: emit at most 4 high-precision, non-overlapping follow-up search queries. \
+Each query MUST be concise (4-8 core keywords, <= 80 chars) targeting 1-2 specific entities or \
+topics — NEVER stuff 4+ company names or long keyword lists into one query (search engines \
+return zero hits on over-stuffed queries). Prefer native English or local-language primary-source \
+terms when researching international companies (e.g. `ASML China revenue 2026 annual report`, \
+`China rare earth gallium export controls 2026`). If coverage is already complete, \
 return {\"gaps\": [], \"follow_up_queries\": []}.";
 
 const DIRECT_SYNTHESIS_MAX_SOURCES: usize = 12;
@@ -66,6 +65,8 @@ You are a research query planner. Decompose a user's research question into comp
 non-overlapping search queries that cover EVERY sub-topic, component, and financial/technical \
 dimension explicitly requested in the question (data/metrics, primary filings, specific \
 subsystems/suppliers, ownership/pricing/margins, limitations). \
+Keep each angle query concise (4-9 core keywords, targeting 1-2 entities/topics per query; \
+never stuff many company names into one query so search engines keep high recall). \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"angles\": [\"query 1\", \"query 2\", \"query 3\"], \"query_by_lang\": {}}";
 
@@ -88,22 +89,23 @@ numbered source material provided. Rules:\n\
 (1) Every sentence that states a fact, figure, date, quote, cause or consequence MUST end with \
 one or more `[N]` citations to the sources that support it. If no source supports a sentence, \
 do not write it.\n\
-(2) Write about the topic, not about the sources. The only place for coverage gaps is the final \
-Gaps line.\n\
+(2) Focus on the question at the requested depth. In the final Gaps line mention only \
+limitations that change how the reader should interpret an answer they requested. \
+Omit speculative follow-up tasks, unrelated metrics and wish lists of possible sources.\n\
 (3) Use only the provided material; add nothing from memory.\n\
-(4) Scale depth to the corpus: for comprehensive multi-batch research, organize `## Synthesis` \
-into clear `###` subsections (never extra `##` headings) with detailed markdown comparison tables \
-covering every dimension asked in the question.\n\
+(4) Write the deliverable itself. Follow the requested audience, language, length and format \
+in the question and focus. A short request needs a concise answer even when many sources were \
+collected. Use `###` subsections or comparison tables only when they help the reader.\n\
 (5) When sources disagree, say so and cite each side.\n\
-(6) Write in the language of the question.\n\
+(6) Unless explicitly requested otherwise, write in the language of the question.\n\
 (7) Finish every sentence. Output exactly three top-level `##` sections, in this order:\n\n\
 ## Headline\n\
-<one-line answer, no citations>\n\n\
+<brief answer in the language of the question. State the main finding on one line.>\n\n\
 ## Confidence\n\
 <a number from 0.0 to 1.0 reflecting source agreement and depth>\n\n\
 ## Synthesis\n\
-<structured cited prose with ### subsections and markdown tables>\n\
-Gaps: <one line naming what the sources do not cover, or \"none\"; keep the English word \
+<cited answer in the requested style>\n\
+Gaps: <one line naming any material unresolved limitation, or \"none\". Keep the English word \
 \"Gaps:\" whatever the language>";
 
 const RESEARCHER_SYSTEM_PROMPT: &str = "\
@@ -1125,7 +1127,7 @@ fn build_gap_check_job(workspace_root: &Path, state: &WorkflowState, out_path: &
     }
 
     prompt.push_str(
-        "Identify concrete missing facts/dimensions/filings and output up to 4 targeted follow-up search queries as JSON.",
+        "Which requested conclusions still lack support? Return targeted queries for those gaps as JSON, or empty arrays when the question is covered.",
     );
 
     json!({
@@ -1139,7 +1141,6 @@ fn build_gap_check_job(workspace_root: &Path, state: &WorkflowState, out_path: &
         "max_model_calls": 1,
         "fresh_session": true,
         "effort": "off",
-        "max_output_tokens": GAP_CHECK_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "gap_check:v1"
     })
@@ -1174,7 +1175,6 @@ fn build_plan_job(state: &WorkflowState, out_path: &str) -> Value {
         "max_model_calls": 1,
         "fresh_session": true,
         "effort": "off",
-        "max_output_tokens": PLAN_MAX_OUTPUT_TOKENS,
         "output_path": out_path,
         "state_key": "plan:v1"
     })
@@ -1268,7 +1268,6 @@ fn build_pending_map_jobs(workspace_root: &Path, state: &WorkflowState) -> Vec<V
             "max_model_calls": 1,
             "fresh_session": true,
             "effort": "off",
-            "max_output_tokens": MAP_MAX_OUTPUT_TOKENS,
             "output_path": batch.output_path,
             "state_key": format!("map:{}", batch.id)
         });
@@ -1360,8 +1359,7 @@ fn build_reduce_job(
         "allowed_tools": [],
         "max_model_calls": 1,
         "fresh_session": true,
-        "effort": "medium",
-        "max_output_tokens": REDUCE_MAX_OUTPUT_TOKENS,
+        "effort": if attempt > 1 { "off" } else { "low" },
         "output_path": out_path,
         "state_key": format!("reduce:attempt-{attempt}")
     }))
@@ -1417,22 +1415,25 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
     if let Some(corpus) = &state.corpus {
         source_count = corpus.sources.len();
         rounds = corpus.queries_used.len();
-        report.push_str(&format!("## Sources ({source_count})\n\n"));
-        for s in &corpus.sources {
-            report.push_str(&format!("### Source [{}]: {}\n", s.index, s.url));
-            if let Some(f) = &s.file {
-                report.push_str(&format!("_Full content: `{f}`_\n\n"));
-            } else {
-                report.push_str("_Headline only._\n\n");
+        // The full corpus and search history remain in the research workspace.
+        // Keep the public report and the parent's citation numbers in sync.
+        let mut sources = corpus
+            .sources
+            .iter()
+            .filter(|s| cited.contains(&s.index))
+            .peekable();
+        if sources.peek().is_some() {
+            report.push_str("## Sources\n\n");
+            for source in sources {
+                let note = if source.headline_only {
+                    " (headline only)"
+                } else {
+                    ""
+                };
+                report.push_str(&format!("- [{}] <{}>{note}\n", source.index, source.url));
             }
-            report.push_str(&s.preview);
-            report.push_str("\n\n---\n\n");
+            report.push('\n');
         }
-        report.push_str("## Search Queries Used\n\n");
-        for (i, q) in corpus.queries_used.iter().enumerate() {
-            report.push_str(&format!("{}. {q}\n", i + 1));
-        }
-        report.push('\n');
 
         // Update `items.json` with citation flags, report path, and diagnostics.
         if let Ok(full_items) =
@@ -1461,7 +1462,6 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
         report.push('\n');
     }
 
-    report.push_str(&format!("\n---\nReport saved to: {}\n", state.deliverable));
     workspace::write_atomic(workspace_root, &state.deliverable, report.as_bytes())?;
 
     let status = if draft.truncated.is_some() {
@@ -1469,6 +1469,20 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
     } else {
         "ok"
     };
+    // The parent can use the same research for a reply or for further work.
+    // Preserve the report's numbering without repeating the entire corpus.
+    let references: Vec<_> = state
+        .corpus
+        .iter()
+        .flat_map(|corpus| &corpus.sources)
+        .filter(|s| cited.contains(&s.index))
+        .map(|s| {
+            json!({
+                "index": s.index, "title": s.title, "url": s.url,
+                "headline_only": s.headline_only,
+            })
+        })
+        .collect();
     Ok(json!({
         "status": status,
         "deliverable": state.deliverable,
@@ -1480,7 +1494,11 @@ fn finalize(workspace_root: &Path, workflow: &str, args: &Value) -> Result<Value
         "rounds": rounds,
         "attempts": draft.attempts,
         "uncited_flagged": draft.uncited_flagged,
-        "diagnostics": state.diagnostics
+        "diagnostics": state.diagnostics,
+        "synthesis": {
+            "text": draft.synthesis,
+            "references": references
+        }
     }))
 }
 
@@ -1589,6 +1607,23 @@ fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Prevent over-stuffed LLM search queries (e.g. 20 company names crammed into one query)
+/// from returning zero hits on SearXNG / Bing / DuckDuckGo. Preserves normal concise queries
+/// verbatim; trims runaway multi-word queries to at most 10 whitespace tokens (or 80 CJK chars).
+fn compact_search_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() > 10 {
+        return words[..10].join(" ");
+    }
+    if words.len() <= 2 && trimmed.chars().count() > 80 {
+        return octos_research::text::truncate_chars(trimmed, 80, "")
+            .trim()
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
 fn parse_gap_check_output(raw: &str, already_used: &[String]) -> (Vec<String>, Vec<String>) {
     let cleaned = raw
         .trim()
@@ -1619,9 +1654,9 @@ fn parse_gap_check_output(raw: &str, already_used: &[String]) -> (Vec<String>, V
         .flatten()
         .filter_map(Value::as_str)
     {
-        let trimmed = q.trim();
-        if trimmed.len() >= 3 && seen.insert(trimmed.to_ascii_lowercase()) {
-            queries.push(trimmed.to_string());
+        let compacted = compact_search_query(q);
+        if compacted.len() >= 3 && seen.insert(compacted.to_ascii_lowercase()) {
+            queries.push(compacted);
             if queries.len() >= 4 {
                 break;
             }
@@ -1643,7 +1678,7 @@ fn parse_plan_output(raw: &str, original_query: &str) -> (Vec<String>, BTreeMap<
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
+            .map(compact_search_query)
             .filter(|s| !s.is_empty())
             .take(8)
             .collect();
@@ -1892,9 +1927,21 @@ mod tests {
         .unwrap();
         assert_eq!(fin["status"], "ok");
         assert_eq!(fin["cited_count"], 1);
+        assert!(fin.get("final_answer").is_none());
         let report = std::fs::read_to_string(dir.path().join("research/demo/final.md")).unwrap();
         assert!(report.contains("Rust usage grew 35% in 2026 [1]."));
-        assert!(report.contains("https://example.com/a"));
+        assert!(report.contains("[1] <https://example.com/a>"));
+        assert!(!report.contains("Rust 2026 grew 35%."));
+        assert!(
+            fin["synthesis"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("2026 [1]")
+        );
+        let references = fin["synthesis"]["references"].as_array().unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0]["index"], 1);
+        assert_eq!(references[0]["url"], "https://example.com/a");
     }
 
     #[tokio::test]
@@ -1952,7 +1999,7 @@ mod tests {
         for job in map_jobs {
             assert_eq!(job["phase"], "map");
             assert_eq!(job["effort"], "off");
-            assert_eq!(job["max_output_tokens"], MAP_MAX_OUTPUT_TOKENS);
+            assert!(job.get("max_output_tokens").is_none());
             let out = job["output_path"].as_str().unwrap();
             workspace::write_atomic(dir.path(), out, b"Extracted fact [1] and [2].\n").unwrap();
         }
@@ -1971,8 +2018,8 @@ mod tests {
         .unwrap();
         let red1 = &n_red1["jobs"][0];
         assert_eq!(red1["phase"], "reduce");
-        assert_eq!(red1["effort"], "medium");
-        assert_eq!(red1["max_output_tokens"], REDUCE_MAX_OUTPUT_TOKENS);
+        assert_eq!(red1["effort"], "low");
+        assert!(red1.get("max_output_tokens").is_none());
         assert_eq!(red1["state_key"], "reduce:attempt-1");
         let red1_out = red1["output_path"].as_str().unwrap();
 
@@ -1999,6 +2046,7 @@ mod tests {
         assert_eq!(n_red2["done"], false);
         let red2 = &n_red2["jobs"][0];
         assert_eq!(red2["state_key"], "reduce:attempt-2");
+        assert_eq!(red2["effort"], "off");
         assert!(
             red2["prompt"]
                 .as_str()
@@ -2059,6 +2107,14 @@ mod tests {
         );
         let (empty_g, empty_q) = parse_gap_check_output("not json", &used);
         assert!(empty_g.is_empty() && empty_q.is_empty());
+
+        let stuffed = "ASML ASM International BESI Soitec Infineon STMicroelectronics NXP Aixtron Siltronic China revenue exposure 2026 annual report";
+        let compacted = compact_search_query(stuffed);
+        assert_eq!(compacted.split_whitespace().count(), 10);
+        assert_eq!(
+            compact_search_query("ASML China revenue 2026"),
+            "ASML China revenue 2026"
+        );
     }
 
     #[tokio::test]

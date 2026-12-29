@@ -168,22 +168,15 @@ pub fn serp_scrape_default_notice(lookup: impl Fn(&str) -> Option<String>) -> Op
 /// and how to widen the search.
 pub fn no_results_message(query: &str, tried: &[String]) -> String {
     let tried = if tried.is_empty() {
-        "none (the query is not news-ish and no SearXNG or search API key is configured)"
-            .to_string()
+        "none".to_string()
     } else {
         tried.join(", ")
     };
     format!(
         "No results for: {query}\n\nProviders tried: {tried}.\n\n\
-         For more results on general queries, add a search API key (BRAVE_API_KEY, \
-         SERPER_API_KEY, TAVILY_API_KEY, YDC_API_KEY, KEENABLE_API_KEY or PERPLEXITY_API_KEY), set \
-         {SEARXNG_URL_ENV} to a self-hosted SearXNG instance (with the `json` format \
-         enabled), or set {AGENT_REACH_URL_ENV} to an Agent Reach API server. For news, use category \"news\" or a recent `since`. Results-page \
-         search (DuckDuckGo, Bing, Brave and Google results pages, the way SearXNG \
-         searches) is on unless {SERP_SCRAPE_ENV}=0; an engine that answered with a \
-         challenge page is suspended for a while (octos does not solve challenges). Note: \
-         search engines' terms may not allow automated queries (Google and Bing: high \
-         risk; DuckDuckGo: its robots.txt allows the HTML page, its terms promise \
-         nothing).\n"
+         Try broader or shorter keywords, remove exact quote constraints, switch language, or \
+         try category \"news\" vs \"general\". If an upstream search engine returned a temporary \
+         rate-limit or challenge page, it enters brief cooldown automatically — do not repeat the \
+         same query immediately.\n"
     )
 }

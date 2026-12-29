@@ -199,6 +199,60 @@ fn keyed_available() -> Vec<Provider> {
     .collect()
 }
 
+pub fn keenable_configured() -> bool {
+    env_nonempty("KEENABLE_API_KEY").is_some()
+}
+
+/// Whether `provider` is configured and usable in the current environment.
+/// Unconfigured paid API providers return `false` so they are neither advertised
+/// in MCP tool schemas nor invoked when hallucinated by a model.
+pub fn is_provider_configured(p: Provider) -> bool {
+    match p {
+        Provider::Metasearch => octos_research::metasearch::enabled(|k| std::env::var(k).ok()),
+        Provider::Gdelt | Provider::GoogleNewsRss => true,
+        Provider::Searxng => env_nonempty(octos_research::SEARXNG_URL_ENV).is_some(),
+        Provider::AgentReach => env_nonempty(octos_research::AGENT_REACH_URL_ENV).is_some(),
+        Provider::Tavily => env_nonempty("TAVILY_API_KEY").is_some(),
+        Provider::Exa => env_nonempty("EXA_API_KEY").is_some(),
+        Provider::Brave => env_nonempty("BRAVE_API_KEY").is_some(),
+        Provider::Serper => env_nonempty("SERPER_API_KEY").is_some(),
+        Provider::You => env_nonempty("YDC_API_KEY").is_some(),
+        Provider::Keenable => env_nonempty("KEENABLE_API_KEY").is_some(),
+        Provider::Perplexity => env_nonempty("PERPLEXITY_API_KEY").is_some(),
+        Provider::DuckDuckGo | Provider::BingBrowser => {
+            octos_research::serp_scrape_allowed(|k| std::env::var(k).ok())
+        }
+    }
+}
+
+/// Search engine identifiers actually configured in the current environment,
+/// used to render honest MCP tool descriptions without advertising unconfigured
+/// paid search APIs.
+pub fn configured_search_engines() -> Vec<String> {
+    let mut engines = Vec::new();
+    let ms_enabled = octos_research::metasearch::enabled(|k| std::env::var(k).ok());
+    if ms_enabled {
+        engines.push("metasearch".to_string());
+    }
+    engines.push("gdelt".to_string());
+    engines.push("google_news_rss".to_string());
+    if env_nonempty(octos_research::SEARXNG_URL_ENV).is_some() {
+        engines.push("searxng".to_string());
+    }
+    if env_nonempty(octos_research::AGENT_REACH_URL_ENV).is_some() {
+        engines.push("agent_reach".to_string());
+        engines.push("agent_reach:<channel>".to_string());
+    }
+    for p in keyed_available() {
+        engines.push(p.id().to_string());
+    }
+    if !ms_enabled && octos_research::serp_scrape_allowed(|k| std::env::var(k).ok()) {
+        engines.push("duckduckgo".to_string());
+        engines.push("bing_cdp".to_string());
+    }
+    engines
+}
+
 pub fn auto_plan(news: bool, allow_serp_scrape: bool) -> Vec<Provider> {
     plan::plan(&PlanInput {
         news,
@@ -391,6 +445,13 @@ pub async fn search_round(
                     p.id(),
                     octos_research::SERP_SCRAPE_ENV
                 ));
+                return out;
+            }
+            Some((p, _)) if !is_provider_configured(p) => {
+                out.notes.push(format!(
+                    "search_engine `{}` is not configured in this environment; using configured free/self-hosted providers instead.",
+                    p.id()
+                ));
             }
             Some((p, ar_channel)) => {
                 run_parallel(
@@ -404,19 +465,25 @@ pub async fn search_round(
                     &mut out,
                 )
                 .await;
-                if !out.hits.is_empty() || !out.answer.is_empty() {
-                    return out;
+                if out.hits.is_empty() && out.answer.is_empty() && out.errors.is_empty() {
+                    out.notes.push(format!(
+                        "explicit search_engine `{id}` returned no results (no fallback to other providers)."
+                    ));
                 }
+                return out;
             }
-            None => out.errors.push(format!("unknown search_engine `{id}`")),
+            None => {
+                out.errors.push(format!("unknown search_engine `{id}`"));
+                return out;
+            }
         }
     }
 
-    // Tier 1 + 2: free structured sources + self-hosted SearXNG.
+    // Tier 1 + 2: free structured sources + self-hosted SearXNG & Agent Reach in parallel.
     let first: Vec<Provider> = plan
         .iter()
         .copied()
-        .filter(|p| p.is_free_structured() || *p == Provider::Searxng)
+        .filter(|p| p.is_free_structured() || matches!(p, Provider::Searxng | Provider::AgentReach))
         .collect();
     if !first.is_empty() {
         run_parallel(opts, &first, query, lang, count, objective, None, &mut out).await;
@@ -431,18 +498,21 @@ pub async fn search_round(
     }
 
     // If free tier returned only reference entries (Wikipedia/Wikidata) and metasearch is off,
-    // allow downstream optional/keyed/SERP tiers to supply web hits.
+    // allow downstream keyed/SERP tiers to supply web hits.
     let only_reference = !news && !out.hits.is_empty() && out.hits.iter().all(is_reference_hit);
     if out.hits.len() >= count as usize && !only_reference {
         return out;
     }
 
-    // Tier 3: optional self-hosted Agent Reach (when `AGENT_REACH_URL` is configured) followed by
-    // keyed APIs with sequential rotation on quota/rate-limit/error until `count` is filled.
+    // Tier 3: keyed APIs with sequential rotation on quota/rate-limit/error until `count` is filled.
     let keyed: Vec<Provider> = plan
         .iter()
         .copied()
-        .filter(|p| !p.is_free_structured() && *p != Provider::Searxng && !p.is_serp_scrape())
+        .filter(|p| {
+            !p.is_free_structured()
+                && !matches!(p, Provider::Searxng | Provider::AgentReach)
+                && !p.is_serp_scrape()
+        })
         .collect();
     for p in keyed {
         if out.hits.len() >= count as usize && !only_reference {
@@ -1192,7 +1262,7 @@ fn agent_reach_cooldown() -> &'static Mutex<Option<Instant>> {
     COOLDOWN.get_or_init(|| Mutex::new(None))
 }
 
-fn agent_reach_cooldown_remaining() -> Option<Duration> {
+pub(crate) fn agent_reach_cooldown_remaining() -> Option<Duration> {
     let mut guard = agent_reach_cooldown().lock().ok()?;
     let until = (*guard)?;
     let now = Instant::now();
@@ -1204,7 +1274,7 @@ fn agent_reach_cooldown_remaining() -> Option<Duration> {
     }
 }
 
-fn set_agent_reach_cooldown(duration: Duration) {
+pub(crate) fn set_agent_reach_cooldown(duration: Duration) {
     if let Ok(mut guard) = agent_reach_cooldown().lock() {
         *guard = Some(Instant::now() + duration);
     }
@@ -1395,5 +1465,72 @@ mod tests {
                 Provider::Tavily
             ]
         );
+    }
+
+    #[test]
+    fn configured_search_engines_excludes_unconfigured_paid_providers() {
+        let engines = configured_search_engines();
+        for paid in [
+            (Provider::Serper, "SERPER_API_KEY"),
+            (Provider::Tavily, "TAVILY_API_KEY"),
+            (Provider::Exa, "EXA_API_KEY"),
+            (Provider::Brave, "BRAVE_API_KEY"),
+            (Provider::You, "YDC_API_KEY"),
+            (Provider::Keenable, "KEENABLE_API_KEY"),
+            (Provider::Perplexity, "PERPLEXITY_API_KEY"),
+        ] {
+            if env_nonempty(paid.1).is_none() {
+                assert!(
+                    !is_provider_configured(paid.0),
+                    "unconfigured {} must not report configured",
+                    paid.0.id()
+                );
+                assert!(
+                    !engines.iter().any(|e| e == paid.0.id()),
+                    "unconfigured {} must not appear in configured_search_engines()",
+                    paid.0.id()
+                );
+            }
+        }
+        assert!(engines.iter().any(|e| e == "gdelt"));
+        assert!(engines.iter().any(|e| e == "google_news_rss"));
+    }
+
+    #[tokio::test]
+    async fn explicit_engine_error_or_empty_never_switches_to_other_providers() {
+        let make_opts = |allow_serp: bool| SearchOptions {
+            filters: Filters::new(Vec::new(), None, Vec::new(), Vec::new(), None).unwrap(),
+            query_by_lang: BTreeMap::new(),
+            region: None,
+            category: Category::Auto,
+            allow_serp_scrape: allow_serp,
+            now: Utc::now(),
+        };
+        let opts = make_opts(true);
+        // Unknown explicit engine must return an error without falling through to metasearch/searxng.
+        let unknown = search_round(&opts, Some("nonexistent_engine"), "rust", None, 3, None).await;
+        assert!(unknown.tried.is_empty());
+        assert!(unknown.hits.is_empty());
+        assert!(
+            unknown
+                .errors
+                .iter()
+                .any(|e| e.contains("unknown search_engine"))
+        );
+
+        // Disabled explicit SERP engine must also return immediately without falling through.
+        let no_serp = make_opts(false);
+        let disabled = search_round(&no_serp, Some("duckduckgo"), "rust", None, 3, None).await;
+        assert!(disabled.tried.is_empty());
+        assert!(disabled.hits.is_empty());
+        assert!(disabled.errors.iter().any(|e| e.contains("disabled")));
+
+        // Configured explicit `agent_reach` in cooldown must NEVER fall through to `searxng` or `metasearch`.
+        set_agent_reach_cooldown(Duration::from_secs(5));
+        if is_provider_configured(Provider::AgentReach) {
+            let ar = search_round(&opts, Some("agent_reach"), "rust", None, 3, None).await;
+            assert!(!ar.tried.iter().any(|p| p == "searxng" || p == "metasearch"));
+        }
+        set_agent_reach_cooldown(Duration::from_secs(0));
     }
 }

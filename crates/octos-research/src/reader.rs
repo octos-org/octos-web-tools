@@ -518,7 +518,26 @@ pub async fn extract_pdf_bytes(bytes: Vec<u8>) -> Result<String, String> {
     #[cfg(feature = "pdf")]
     {
         let raw = tokio::task::spawn_blocking(move || {
-            pdf_extract::extract_text_from_mem(&bytes).map_err(|e| e.to_string())
+            use pdf_extract::{Document, Object, PlainTextOutput, output_doc};
+
+            let mut doc = Document::load_mem(&bytes).map_err(|e| e.to_string())?;
+            if doc.is_encrypted() {
+                doc.decrypt("").map_err(|e| e.to_string())?;
+            }
+            // pdf-extract 0.12 interprets every Do target as PDF operators.
+            // Keep Form XObjects (which can hold text), but never parse image bytes as paths.
+            for object in doc.objects.values_mut() {
+                let Object::Stream(stream) = object else {
+                    continue;
+                };
+                if matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
+                {
+                    stream.set_plain_content(Vec::new());
+                }
+            }
+            let mut text = String::new();
+            output_doc(&doc, &mut PlainTextOutput::new(&mut text)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(text)
         })
         .await
         .map_err(|e| format!("pdf worker failed: {e}"))??;
@@ -544,7 +563,15 @@ fn normalize_pdf_text(raw: &str) -> String {
             }
         } else {
             blank_run = 0;
-            out.push_str(trimmed);
+            // An unmapped glyph can be a NUL. Keep adjacent fields separate
+            // without losing the tabs and spaces that align financial tables.
+            out.extend(trimmed.chars().map(|c| {
+                if c.is_ascii_control() && c != '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            }));
             out.push('\n');
         }
     }
@@ -587,6 +614,13 @@ mod tests {
     }
 
     #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_text_preserves_columns_around_unmapped_glyphs() {
+        let text = normalize_pdf_text("MULTI\0TARGET\n  Q3\t7,560  431\0(53)\r\n");
+        assert_eq!(text, "MULTI TARGET\nQ3\t7,560  431 (53)");
+    }
+
+    #[cfg(feature = "pdf")]
     #[tokio::test]
     async fn extracts_text_from_valid_pdf_and_rejects_non_pdf() {
         assert!(
@@ -595,8 +629,14 @@ mod tests {
                 .is_err()
         );
 
-        // Minimal single-page valid PDF containing ASCII text.
-        let stream = b"BT\n/F1 12 Tf\n72 720 Td\n(ASML Neways 2025 Revenue EUR 490M) Tj\nET\n";
+        // These grayscale pixel values happen to spell PDF text operators.
+        let pixels = "BT /F1 12 Tf (image data) Tj ET";
+        let image = format!(
+            "6 0 obj\n<< /Type /XObject /Subtype /Image /Width {0} /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {0} >>\nstream\n{pixels}\nendstream\nendobj\n",
+            pixels.len()
+        );
+        let stream =
+            b"/Im1 Do\nBT\n/F1 12 Tf\n72 720 Td\n(ASML Neways 2025 Revenue EUR 490M) Tj\nET\n";
         let obj4 = format!(
             "4 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
             stream.len(),
@@ -608,9 +648,10 @@ mod tests {
         let objs: Vec<&[u8]> = vec![
             b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
             b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>\nendobj\n",
             obj4.as_bytes(),
             b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+            image.as_bytes(),
         ];
         for obj in &objs {
             offsets.push(pdf.len());
@@ -634,6 +675,7 @@ mod tests {
         let text = extract_pdf_bytes(pdf)
             .await
             .expect("valid PDF should extract");
+        assert!(!text.contains("image data"));
         assert!(
             text.contains("ASML Neways 2025 Revenue EUR 490M"),
             "unexpected extracted text: {text:?}"

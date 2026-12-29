@@ -1,12 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eyre::{Result, bail};
 use octos_research::reader::{self, Reader, ReaderConfig};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::browser;
+use crate::search;
 use crate::ssrf::check_url;
 
 const MAX_REDIRECTS: usize = 5;
@@ -40,7 +42,8 @@ fn default_max_chars() -> usize {
 ///
 /// Uses DNS-pinned SSRF checks on every hop, per-host spacing, 429/503 backoff,
 /// readability extraction with HTML-to-Markdown fallback, opt-in robots.txt, and
-/// headless-Chrome rendering when `render == true`.
+/// when `render == true`, tries self-hosted Agent Reach (`/v1/read`) first before
+/// falling back to the pooled headless-Chrome tab renderer.
 pub fn build_reader(render: bool, keep_html: bool, allow_private: bool) -> Reader {
     let interval_ms = std::env::var("DEEP_SEARCH_HOST_INTERVAL_MS")
         .ok()
@@ -50,6 +53,9 @@ pub fn build_reader(render: bool, keep_html: bool, allow_private: bool) -> Reade
     let renderer: Option<reader::Renderer> = render.then(|| {
         Arc::new(move |url: String| {
             Box::pin(async move {
+                if !allow_private && let Ok(rendered) = fetch_via_agent_reach(&url).await {
+                    return Ok(rendered);
+                }
                 browser::render_page(&url, allow_private)
                     .await
                     .map_err(|e| e.to_string())
@@ -59,6 +65,7 @@ pub fn build_reader(render: bool, keep_html: bool, allow_private: bool) -> Reade
     Reader::new(ReaderConfig {
         host_interval: Duration::from_millis(interval_ms),
         timeout: Duration::from_secs(15),
+        render_timeout: Duration::from_secs(28),
         max_page_bytes: MAX_BODY_BYTES,
         respect_robots: octos_research::respect_robots(|k| std::env::var(k).ok()),
         keep_html,
@@ -66,6 +73,148 @@ pub fn build_reader(render: bool, keep_html: bool, allow_private: bool) -> Reade
         renderer,
         ..Default::default()
     })
+}
+
+fn agent_reach_read_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(16))
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent(octos_research::USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn agent_reach_read_url(base: &str) -> std::result::Result<String, String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid AGENT_REACH_URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("AGENT_REACH_URL must use http:// or https://".to_string());
+    }
+    let root = trimmed
+        .strip_suffix("/v1/search")
+        .or_else(|| trimmed.strip_suffix("/v1/read"))
+        .unwrap_or(trimmed);
+    Ok(format!("{root}/v1/read"))
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_agent_reach_read(
+    body: &str,
+    requested_url: &str,
+) -> std::result::Result<reader::Rendered, String> {
+    let data: Value =
+        serde_json::from_str(body).map_err(|e| format!("AgentReach read invalid JSON: {e}"))?;
+    if data.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = data["error"]["message"]
+            .as_str()
+            .unwrap_or("Agent Reach read failed");
+        return Err(msg.to_string());
+    }
+    let item = data["items"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "Agent Reach read returned no items".to_string())?;
+    let text = item["text"].as_str().unwrap_or("").trim();
+    if text.chars().filter(|c| !c.is_whitespace()).count()
+        < octos_research::extract::MIN_MAIN_TEXT_CHARS
+    {
+        return Err("Agent Reach read returned too little text".to_string());
+    }
+    let title = item["title"].as_str().unwrap_or("").trim();
+    let author = item["author"].as_str().unwrap_or("").trim();
+    let published = item["published_at"].as_str().unwrap_or("").trim();
+    let final_url = item["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or(requested_url)
+        .to_string();
+
+    let mut html = String::with_capacity(text.len() + 512);
+    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\">");
+    if !title.is_empty() {
+        html.push_str(&format!("<title>{}</title>", escape_html(title)));
+    }
+    if !author.is_empty() {
+        html.push_str(&format!(
+            "<meta name=\"author\" content=\"{}\">",
+            escape_html(author)
+        ));
+    }
+    if !published.is_empty() {
+        html.push_str(&format!(
+            "<meta property=\"article:published_time\" content=\"{}\">",
+            escape_html(published)
+        ));
+    }
+    html.push_str("</head><body><article>");
+    if !title.is_empty() {
+        html.push_str(&format!("<h1>{}</h1>", escape_html(title)));
+    }
+    for para in text.split("\n\n") {
+        let p = para.trim();
+        if !p.is_empty() {
+            html.push_str(&format!("<p>{}</p>", escape_html(p)));
+        }
+    }
+    html.push_str("</article></body></html>");
+
+    Ok(reader::Rendered {
+        final_url,
+        html,
+        navigations: Vec::new(),
+        status: Some(200),
+    })
+}
+
+async fn fetch_via_agent_reach(url: &str) -> std::result::Result<reader::Rendered, String> {
+    let base = std::env::var(octos_research::AGENT_REACH_URL_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "AGENT_REACH_URL not set".to_string())?;
+    if search::agent_reach_cooldown_remaining().is_some() {
+        return Err("AgentReach in cooldown".to_string());
+    }
+    let endpoint = agent_reach_read_url(&base)?;
+    let mut req = agent_reach_read_client().post(endpoint).json(&json!({
+        "url": url,
+        "timeout": 14,
+    }));
+    if let Ok(token) = std::env::var(octos_research::AGENT_REACH_API_KEY_ENV)
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("AgentReach read error: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if status.as_u16() == 429 {
+        search::set_agent_reach_cooldown(Duration::from_secs(30));
+    }
+    if !status.is_success() {
+        return Err(format!("AgentReach read HTTP {status}"));
+    }
+    parse_agent_reach_read(&body, url)
 }
 
 pub async fn run_fetch(args: FetchArgs, allow_private: bool) -> Result<String> {
@@ -281,6 +430,47 @@ mod tests {
         assert!(md.contains("Title"));
         assert!(md.contains("Hello"));
         assert!(!md.contains("alert(1)"));
+    }
+
+    #[test]
+    fn agent_reach_read_url_and_payload_parsing() {
+        assert_eq!(
+            agent_reach_read_url("http://100.119.99.27:8024/").unwrap(),
+            "http://100.119.99.27:8024/v1/read"
+        );
+        assert_eq!(
+            agent_reach_read_url("http://100.119.99.27:8024/v1/search").unwrap(),
+            "http://100.119.99.27:8024/v1/read"
+        );
+        assert!(agent_reach_read_url("ftp://100.119.99.27:8024").is_err());
+
+        let long_body = "Offshore trust tax filings and Beijing tax notice details. ".repeat(8);
+        let payload = json!({
+            "ok": true,
+            "items": [{
+                "title": "Tax Notice <2026>",
+                "url": "https://example.com/article",
+                "author": "Reporter",
+                "published_at": "2026-12-23T08:00:00Z",
+                "text": long_body
+            }]
+        })
+        .to_string();
+        let rendered = parse_agent_reach_read(&payload, "https://example.com/orig").unwrap();
+        assert_eq!(rendered.final_url, "https://example.com/article");
+        assert!(rendered.html.contains("Tax Notice &lt;2026&gt;"));
+        assert!(rendered.html.contains("article:published_time"));
+        assert!(rendered.html.contains("Offshore trust tax filings"));
+
+        let short_payload = json!({
+            "ok": true,
+            "items": [{"title": "Short", "url": "https://example.com", "text": "too short"}]
+        })
+        .to_string();
+        assert!(parse_agent_reach_read(&short_payload, "https://example.com").is_err());
+
+        let err_payload = json!({"ok": false, "error": {"message": "blocked"}}).to_string();
+        assert!(parse_agent_reach_read(&err_payload, "https://example.com").is_err());
     }
 
     #[tokio::test]
