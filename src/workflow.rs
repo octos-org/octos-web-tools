@@ -121,7 +121,7 @@ finish with the Gaps line.";
 pub fn workflow_driver_definition() -> Value {
     json!({
         "name": "workflow_driver",
-        "description": "deep_research searches and writes a cited report. Set input.max_sources for a total source limit or input.max_results per provider, query and language. synthesize_research summarizes an existing research directory.",
+        "description": "Generic multi-role workflow driver for octos-web-tools. Supports workflow=\"deep_research\" (multi-angle search, parallel polite fetch, map-reduce cited report) and workflow=\"synthesize_research\" (map-reduce over an existing research directory). Driven by octos-harness `workflow_run` via op=prepare|next|finalize.",
         "inputSchema": {
             "type": "object",
             "required": ["op", "workflow"],
@@ -150,7 +150,7 @@ pub fn workflow_driver_definition() -> Value {
                 },
                 "input": {
                     "type": "object",
-                    "description": "For deep_research, max_results limits each provider per query and language. Use max_sources for an optional total across all searches and follow-ups."
+                    "description": "Workflow-specific payload for op=prepare."
                 }
             }
         }
@@ -166,8 +166,6 @@ struct DeepResearchInput {
     depth: u8,
     #[serde(default = "default_max_results")]
     max_results: u8,
-    #[serde(default)]
-    max_sources: Option<std::num::NonZeroUsize>,
     #[serde(default = "default_max_chars_per_page")]
     max_chars_per_page: usize,
     #[serde(default)]
@@ -305,8 +303,6 @@ struct WorkflowState {
 struct SavedSearchParams {
     depth: u8,
     max_results: u8,
-    #[serde(default)]
-    max_sources: Option<std::num::NonZeroUsize>,
     max_chars_per_page: usize,
     lang: OneOrMany,
     query_by_lang: BTreeMap<String, String>,
@@ -480,7 +476,6 @@ async fn prepare(
     let search_params = SavedSearchParams {
         depth,
         max_results: req.max_results.clamp(1, 20),
-        max_sources: req.max_sources,
         max_chars_per_page: req.max_chars_per_page.clamp(1_000, 200_000),
         lang: req.lang,
         query_by_lang: req.query_by_lang,
@@ -915,7 +910,6 @@ fn build_deep_search_args(
         query: query.to_string(),
         depth: params.depth,
         max_results: params.max_results,
-        max_sources: params.max_sources,
         max_chars_per_page: params.max_chars_per_page,
         output: Some("index".to_string()),
         lang: params.lang.clone(),
@@ -938,15 +932,7 @@ fn should_run_gap_check(state: &WorkflowState) -> bool {
     state.workflow == "deep_research"
         && state.mode == MODE_PACKED
         && !state.gap_check_done
-        && state.search_params.as_ref().is_some_and(|p| {
-            p.depth >= 2
-                && p.max_sources.is_none_or(|limit| {
-                    state
-                        .corpus
-                        .as_ref()
-                        .is_none_or(|c| c.sources.len() < limit.get())
-                })
-        })
+        && state.search_params.as_ref().is_some_and(|p| p.depth >= 2)
 }
 
 async fn collect_and_partition(
@@ -2159,7 +2145,6 @@ mod tests {
             search_params: Some(SavedSearchParams {
                 depth: 2,
                 max_results: 8,
-                max_sources: None,
                 max_chars_per_page: 20_000,
                 lang: OneOrMany::default(),
                 query_by_lang: BTreeMap::new(),
@@ -2211,15 +2196,6 @@ mod tests {
             blocked_reason: None,
             diagnostics: Vec::new(),
         };
-
-        // The same total applies when a workflow resumes for its gap check.
-        state.search_params.as_mut().unwrap().max_sources = std::num::NonZeroUsize::new(4);
-        assert!(!should_run_gap_check(&state));
-        let params = state.search_params.as_ref().unwrap();
-        let search = build_deep_search_args(&state.query, params, Vec::new());
-        assert_eq!(search.remaining_sources(3), 1);
-        assert_eq!(search.remaining_sources(4), 0);
-        state.search_params.as_mut().unwrap().max_sources = None;
 
         // Mark initial map batches done -> advance_state enters GapCheck.
         for b in &state.batches {

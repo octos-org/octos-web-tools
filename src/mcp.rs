@@ -63,7 +63,7 @@ impl McpServer {
         }
         if has_agent_reach {
             search_sources.push(
-                "self-hosted Agent Reach (`agent_reach` / `agent_reach:<channel>`)".to_string(),
+                "self-hosted Agent Reach (`agent_reach`, `agent_reach:youtube`, or `agent_reach:<channel>`)".to_string(),
             );
         }
         if !paid_active.is_empty() {
@@ -138,7 +138,7 @@ impl McpServer {
         json!([
             {
                 "name": "web_fetch",
-                "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), and optional headless Chrome rendering for JS-heavy or blocked pages.",
+                "description": "Fetch a public HTTP/HTTPS webpage with DNS-pinned SSRF protection, per-host throttling, readability extraction (with Markdown/text modes), optional headless Chrome rendering for JS-heavy or blocked pages, and automatic YouTube video transcript extraction when `AGENT_REACH_URL` is configured.",
                 "annotations": {
                     "readOnlyHint": true,
                     "destructiveHint": false
@@ -158,6 +158,10 @@ impl McpServer {
                             "type": "string",
                             "enum": ["auto", "off"],
                             "description": "auto (default): render JS-heavy/blocked pages in headless Chrome; off: plain HTTP only"
+                        },
+                        "lang": {
+                            "type": "string",
+                            "description": "Preferred subtitle language(s) for YouTube video URLs (e.g. \"en,zh-Hans\")"
                         }
                     },
                     "required": ["url"]

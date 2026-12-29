@@ -7,6 +7,7 @@ mod search;
 mod ssrf;
 mod workflow;
 mod workspace;
+mod youtube;
 
 use std::path::PathBuf;
 use std::sync::Arc;
