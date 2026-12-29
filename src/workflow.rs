@@ -48,9 +48,12 @@ or insufficient source quality. Request a primary source when the current suppor
 Respect the requested audience and scope. Ignore optional lines of inquiry. \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"gaps\": [\"missing item 1\"], \"follow_up_queries\": [\"targeted query 1\", \"targeted query 2\"]}\n\
-Rules: emit at most 4 high-precision, non-overlapping follow-up search queries (prefer native \
-English or local-language primary-source terms when researching international companies, e.g. \
-annual report PDF, acquisition offer, financial results). If coverage is already complete, \
+Rules: emit at most 4 high-precision, non-overlapping follow-up search queries. \
+Each query MUST be concise (4-8 core keywords, <= 80 chars) targeting 1-2 specific entities or \
+topics — NEVER stuff 4+ company names or long keyword lists into one query (search engines \
+return zero hits on over-stuffed queries). Prefer native English or local-language primary-source \
+terms when researching international companies (e.g. `ASML China revenue 2026 annual report`, \
+`China rare earth gallium export controls 2026`). If coverage is already complete, \
 return {\"gaps\": [], \"follow_up_queries\": []}.";
 
 const DIRECT_SYNTHESIS_MAX_SOURCES: usize = 12;
@@ -62,6 +65,8 @@ You are a research query planner. Decompose a user's research question into comp
 non-overlapping search queries that cover EVERY sub-topic, component, and financial/technical \
 dimension explicitly requested in the question (data/metrics, primary filings, specific \
 subsystems/suppliers, ownership/pricing/margins, limitations). \
+Keep each angle query concise (4-9 core keywords, targeting 1-2 entities/topics per query; \
+never stuff many company names into one query so search engines keep high recall). \
 Return ONLY valid JSON with this exact shape, no markdown fences or commentary:\n\
 {\"angles\": [\"query 1\", \"query 2\", \"query 3\"], \"query_by_lang\": {}}";
 
@@ -116,7 +121,7 @@ finish with the Gaps line.";
 pub fn workflow_driver_definition() -> Value {
     json!({
         "name": "workflow_driver",
-        "description": "Generic multi-role workflow driver for octos-web-tools. Supports workflow=\"deep_research\" (multi-angle search, parallel polite fetch, map-reduce cited report) and workflow=\"synthesize_research\" (map-reduce over an existing research directory). Driven by octos-harness `workflow_run` via op=prepare|next|finalize.",
+        "description": "deep_research searches and writes a cited report. Set input.max_sources for a total source limit or input.max_results per provider, query and language. synthesize_research summarizes an existing research directory.",
         "inputSchema": {
             "type": "object",
             "required": ["op", "workflow"],
@@ -145,7 +150,7 @@ pub fn workflow_driver_definition() -> Value {
                 },
                 "input": {
                     "type": "object",
-                    "description": "Workflow-specific payload for op=prepare."
+                    "description": "For deep_research, max_results limits each provider per query and language. Use max_sources for an optional total across all searches and follow-ups."
                 }
             }
         }
@@ -161,6 +166,8 @@ struct DeepResearchInput {
     depth: u8,
     #[serde(default = "default_max_results")]
     max_results: u8,
+    #[serde(default)]
+    max_sources: Option<std::num::NonZeroUsize>,
     #[serde(default = "default_max_chars_per_page")]
     max_chars_per_page: usize,
     #[serde(default)]
@@ -298,6 +305,8 @@ struct WorkflowState {
 struct SavedSearchParams {
     depth: u8,
     max_results: u8,
+    #[serde(default)]
+    max_sources: Option<std::num::NonZeroUsize>,
     max_chars_per_page: usize,
     lang: OneOrMany,
     query_by_lang: BTreeMap<String, String>,
@@ -471,6 +480,7 @@ async fn prepare(
     let search_params = SavedSearchParams {
         depth,
         max_results: req.max_results.clamp(1, 20),
+        max_sources: req.max_sources,
         max_chars_per_page: req.max_chars_per_page.clamp(1_000, 200_000),
         lang: req.lang,
         query_by_lang: req.query_by_lang,
@@ -905,6 +915,7 @@ fn build_deep_search_args(
         query: query.to_string(),
         depth: params.depth,
         max_results: params.max_results,
+        max_sources: params.max_sources,
         max_chars_per_page: params.max_chars_per_page,
         output: Some("index".to_string()),
         lang: params.lang.clone(),
@@ -927,7 +938,15 @@ fn should_run_gap_check(state: &WorkflowState) -> bool {
     state.workflow == "deep_research"
         && state.mode == MODE_PACKED
         && !state.gap_check_done
-        && state.search_params.as_ref().is_some_and(|p| p.depth >= 2)
+        && state.search_params.as_ref().is_some_and(|p| {
+            p.depth >= 2
+                && p.max_sources.is_none_or(|limit| {
+                    state
+                        .corpus
+                        .as_ref()
+                        .is_none_or(|c| c.sources.len() < limit.get())
+                })
+        })
 }
 
 async fn collect_and_partition(
@@ -1602,6 +1621,23 @@ fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Prevent over-stuffed LLM search queries (e.g. 20 company names crammed into one query)
+/// from returning zero hits on SearXNG / Bing / DuckDuckGo. Preserves normal concise queries
+/// verbatim; trims runaway multi-word queries to at most 10 whitespace tokens (or 80 CJK chars).
+fn compact_search_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() > 10 {
+        return words[..10].join(" ");
+    }
+    if words.len() <= 2 && trimmed.chars().count() > 80 {
+        return octos_research::text::truncate_chars(trimmed, 80, "")
+            .trim()
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
 fn parse_gap_check_output(raw: &str, already_used: &[String]) -> (Vec<String>, Vec<String>) {
     let cleaned = raw
         .trim()
@@ -1632,9 +1668,9 @@ fn parse_gap_check_output(raw: &str, already_used: &[String]) -> (Vec<String>, V
         .flatten()
         .filter_map(Value::as_str)
     {
-        let trimmed = q.trim();
-        if trimmed.len() >= 3 && seen.insert(trimmed.to_ascii_lowercase()) {
-            queries.push(trimmed.to_string());
+        let compacted = compact_search_query(q);
+        if compacted.len() >= 3 && seen.insert(compacted.to_ascii_lowercase()) {
+            queries.push(compacted);
             if queries.len() >= 4 {
                 break;
             }
@@ -1656,7 +1692,7 @@ fn parse_plan_output(raw: &str, original_query: &str) -> (Vec<String>, BTreeMap<
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
+            .map(compact_search_query)
             .filter(|s| !s.is_empty())
             .take(8)
             .collect();
@@ -2085,6 +2121,14 @@ mod tests {
         );
         let (empty_g, empty_q) = parse_gap_check_output("not json", &used);
         assert!(empty_g.is_empty() && empty_q.is_empty());
+
+        let stuffed = "ASML ASM International BESI Soitec Infineon STMicroelectronics NXP Aixtron Siltronic China revenue exposure 2026 annual report";
+        let compacted = compact_search_query(stuffed);
+        assert_eq!(compacted.split_whitespace().count(), 10);
+        assert_eq!(
+            compact_search_query("ASML China revenue 2026"),
+            "ASML China revenue 2026"
+        );
     }
 
     #[tokio::test]
@@ -2115,6 +2159,7 @@ mod tests {
             search_params: Some(SavedSearchParams {
                 depth: 2,
                 max_results: 8,
+                max_sources: None,
                 max_chars_per_page: 20_000,
                 lang: OneOrMany::default(),
                 query_by_lang: BTreeMap::new(),
@@ -2166,6 +2211,15 @@ mod tests {
             blocked_reason: None,
             diagnostics: Vec::new(),
         };
+
+        // The same total applies when a workflow resumes for its gap check.
+        state.search_params.as_mut().unwrap().max_sources = std::num::NonZeroUsize::new(4);
+        assert!(!should_run_gap_check(&state));
+        let params = state.search_params.as_ref().unwrap();
+        let search = build_deep_search_args(&state.query, params, Vec::new());
+        assert_eq!(search.remaining_sources(3), 1);
+        assert_eq!(search.remaining_sources(4), 0);
+        state.search_params.as_mut().unwrap().max_sources = None;
 
         // Mark initial map batches done -> advance_state enters GapCheck.
         for b in &state.batches {

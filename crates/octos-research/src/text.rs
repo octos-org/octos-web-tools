@@ -74,8 +74,10 @@ pub fn looks_cut_off(text: &str) -> Option<&'static str> {
 /// [`CITATION_NEEDED`]. Returns the marked text and how many sentences were
 /// flagged.
 ///
-/// Exempt: headings, table rows, code blocks, the closing `Gaps:` line, and
-/// short fragments (under four words, or under eight characters of CJK
+/// Exempt: headings, bold inline lead-in headings (`**Topic.**`), table rows,
+/// code blocks, list-introducing lines ending in `:`/`：`, the closing `Gaps:`
+/// line, honest meta-statements disclosing that the gathered sources lack data,
+/// and short fragments (under four words, or under eight characters of CJK
 /// text), which are usually headings in disguise or abbreviations the
 /// sentence splitter cut off. A citation after the full stop (`… rose. [2]`)
 /// counts for the sentence before it.
@@ -105,7 +107,8 @@ pub fn flag_uncited_sentences(text: &str) -> (String, usize) {
         for (start, end) in sentence_spans(line) {
             let sentence = &line[start..end];
             let content_end = start + sentence.trim_end().len();
-            if !has_citation(sentence) && is_substantial(sentence) {
+            if !has_citation(sentence) && is_substantial(sentence) && !is_exempt_non_claim(sentence)
+            {
                 out.push_str(&line[start..content_end]);
                 out.push(' ');
                 out.push_str(CITATION_NEEDED);
@@ -117,6 +120,73 @@ pub fn flag_uncited_sentences(text: &str) -> (String, usize) {
         }
     }
     (out, flagged)
+}
+
+/// Exempt non-factual structural spans that cannot meaningfully take a `[N]`
+/// citation: bold run-in headings (`**市场份额与国产替代。**`), list lead-ins
+/// ending in a colon (`以下机制性证据：`), and explicit disclosures that the
+/// gathered sources contain no data/evidence on a topic.
+fn is_exempt_non_claim(sentence: &str) -> bool {
+    let trimmed = sentence.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_bold_lead_in_heading(trimmed) {
+        return true;
+    }
+    let unemphasized = strip_emphasis(trimmed);
+    if unemphasized.ends_with(':') || unemphasized.ends_with('：') {
+        return true;
+    }
+    is_evidence_gap_statement(unemphasized)
+}
+
+fn is_bold_lead_in_heading(trimmed: &str) -> bool {
+    for marker in ["**", "__"] {
+        if let Some(inner) = trimmed
+            .strip_prefix(marker)
+            .and_then(|s| s.strip_suffix(marker))
+        {
+            // Entire span wrapped in a single bold/strong pair without internal closing.
+            if !inner.is_empty() && !inner.contains(marker) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_evidence_gap_statement(text: &str) -> bool {
+    const CJK_GAP_MARKERS: &[&str] = &[
+        "现有材料中无",
+        "现有材料未",
+        "现有材料缺乏",
+        "来源中均无",
+        "来源中无",
+        "材料中无覆盖",
+        "均无直接数据",
+        "均无具体证据",
+        "无直接数据",
+        "无具体证据",
+        "暂无公开数据",
+        "未见公开披露",
+    ];
+    if CJK_GAP_MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const EN_GAP_MARKERS: &[&str] = &[
+        "no direct evidence in",
+        "no direct data in",
+        "no data in the provided",
+        "no data in the current",
+        "no evidence in the provided",
+        "no evidence in the current",
+        "not covered in the provided",
+        "not reported in the provided",
+        "missing from the gathered sources",
+    ];
+    EN_GAP_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Byte spans covering `line` exactly, one per sentence. Trailing citations,
@@ -297,4 +367,32 @@ fn is_list_item(line: &str) -> bool {
 
 fn strip_emphasis(line: &str) -> &str {
     line.trim_matches(|c| c == '*' || c == '_').trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_uncited_exempts_bold_run_in_headings_colon_leadins_and_gap_disclosures() {
+        let report = "\
+**市场份额与国产替代。** IDC 数据显示2026年上半年华为出货57.2万颗 [72]。\n\
+**实体清单执行（12月18日）。** BIS 新增47家实体 [20]。\n\
+**Executive Summary of Findings.** Revenue grew 18% year over year [1].\n\
+现有材料对欧洲与日本供应商的营收敞口均无直接数据，仅有以下机制性证据：\n\
+晶合(Nexchip)的产能与扩产在现有材料中无数据。\n\
+The provided sources contain no direct evidence in this run for Tokyo Electron lobbying.\n\
+没有引用的具体数据声明称2026年全球晶圆厂资本开支达到两千亿美元。\n";
+
+        let (flagged_text, count) = flag_uncited_sentences(report);
+        assert_eq!(
+            count, 1,
+            "only genuine uncited factual claim should be flagged:\n{flagged_text}"
+        );
+        assert!(!flagged_text.contains("**市场份额与国产替代。** [citation needed]"));
+        assert!(!flagged_text.contains("**实体清单执行（12月18日）。** [citation needed]"));
+        assert!(!flagged_text.contains("**Executive Summary of Findings.** [citation needed]"));
+        assert!(!flagged_text.contains("无数据。 [citation needed]"));
+        assert!(flagged_text.contains("资本开支达到两千亿美元。 [citation needed]"));
+    }
 }
