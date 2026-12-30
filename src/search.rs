@@ -434,7 +434,10 @@ pub async fn search_round(
         .map(str::trim)
         .filter(|e| !e.is_empty() && *e != "auto");
     if let Some("all") = explicit {
-        run_parallel(opts, &plan, query, lang, count, objective, None, &mut out).await;
+        run_parallel(
+            opts, &plan, query, lang, count, objective, None, false, &mut out,
+        )
+        .await;
         return out;
     }
     if let Some(id) = explicit {
@@ -462,6 +465,7 @@ pub async fn search_round(
                     count,
                     objective,
                     ar_channel.as_deref(),
+                    false,
                     &mut out,
                 )
                 .await;
@@ -486,7 +490,10 @@ pub async fn search_round(
         .filter(|p| p.is_free_structured() || matches!(p, Provider::Searxng | Provider::AgentReach))
         .collect();
     if !first.is_empty() {
-        run_parallel(opts, &first, query, lang, count, objective, None, &mut out).await;
+        run_parallel(
+            opts, &first, query, lang, count, objective, None, true, &mut out,
+        )
+        .await;
     }
     // If metasearch returned empty on a news query, try direct GDELT + Google News RSS.
     if news && out.hits.is_empty() && first.contains(&Provider::Metasearch) {
@@ -494,13 +501,15 @@ pub async fn search_round(
             .into_iter()
             .filter(|p| !first.contains(p))
             .collect();
-        run_parallel(opts, &direct, query, lang, count, objective, None, &mut out).await;
+        run_parallel(
+            opts, &direct, query, lang, count, objective, None, false, &mut out,
+        )
+        .await;
     }
 
     // If free tier returned only reference entries (Wikipedia/Wikidata) and metasearch is off,
     // allow downstream keyed/SERP tiers to supply web hits.
-    let only_reference = !news && !out.hits.is_empty() && out.hits.iter().all(is_reference_hit);
-    if out.hits.len() >= count as usize && !only_reference {
+    if has_enough_hits(&out.hits, count, news) {
         return out;
     }
 
@@ -515,11 +524,23 @@ pub async fn search_round(
         })
         .collect();
     for p in keyed {
-        if out.hits.len() >= count as usize && !only_reference {
+        if has_enough_hits(&out.hits, count, news) {
             break;
         }
-        run_parallel(opts, &[p], query, lang, count, objective, None, &mut out).await;
+        run_parallel(
+            opts,
+            &[p],
+            query,
+            lang,
+            count,
+            objective,
+            None,
+            false,
+            &mut out,
+        )
+        .await;
     }
+    let only_reference = !news && !out.hits.is_empty() && out.hits.iter().all(is_reference_hit);
 
     // Tier 4: legacy SERP fallback only when metasearch is off (metasearch already runs its own
     // DuckDuckGo/Bing/Brave/Google results-page engines when enabled).
@@ -529,7 +550,18 @@ pub async fn search_round(
                 break;
             }
             let before = out.hits.len();
-            run_parallel(opts, &[p], query, lang, count, objective, None, &mut out).await;
+            run_parallel(
+                opts,
+                &[p],
+                query,
+                lang,
+                count,
+                objective,
+                None,
+                false,
+                &mut out,
+            )
+            .await;
             if out.hits.len() > before {
                 break;
             }
@@ -537,6 +569,11 @@ pub async fn search_round(
     }
 
     out
+}
+
+fn has_enough_hits(hits: &[SearchHit], count: u8, news: bool) -> bool {
+    let only_reference = !news && !hits.is_empty() && hits.iter().all(is_reference_hit);
+    hits.len() >= count as usize && !only_reference
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,8 +585,10 @@ async fn run_parallel(
     count: u8,
     objective: Option<&str>,
     agent_reach_channel: Option<&str>,
+    stop_when_filled: bool,
     out: &mut RoundOut,
 ) {
+    let news = opts.is_news(query);
     let futs = providers.iter().map(|p| async move {
         let r = tokio::time::timeout(
             Duration::from_secs(40),
@@ -559,35 +598,49 @@ async fn run_parallel(
         .unwrap_or_else(|_| Err("timed out".to_string()));
         (*p, r)
     });
-    let results = futures::future::join_all(futs).await;
     for p in providers {
         push_unique(&mut out.tried, p.id().to_string());
     }
+    let stop = stop_when_filled.then_some((count, news));
+    collect_finished(futs, stop, out).await;
+}
+
+/// Merge provider results in completion order. With `stop` set, once enough
+/// non-reference hits are in, drop (cancel) the remaining straggler futures
+/// instead of blocking until every provider finishes or times out.
+async fn collect_finished<F>(
+    futs: impl IntoIterator<Item = F>,
+    stop: Option<(u8, bool)>,
+    out: &mut RoundOut,
+) where
+    F: std::future::Future<Output = (Provider, std::result::Result<ProviderOut, String>)>,
+{
+    let mut pending: futures::stream::FuturesUnordered<_> = futs.into_iter().collect();
     let mut seen: HashSet<String> = out
         .hits
         .iter()
         .map(|h| octos_research::urls::dedup_key(&h.url))
         .collect();
-    for (p, r) in results {
+    while let Some((p, r)) = pending.next().await {
         match r {
             Ok(po) => {
                 if po.hits.is_empty() && po.answer.is_empty() {
                     out.errors.push(format!("{}: no results", p.id()));
-                    continue;
-                }
-                push_unique(&mut out.providers, p.id().to_string());
-                for n in po.notes {
-                    push_unique(&mut out.notes, n);
-                }
-                if !po.answer.trim().is_empty() {
-                    if !out.answer.is_empty() {
-                        out.answer.push_str("\n\n");
+                } else {
+                    push_unique(&mut out.providers, p.id().to_string());
+                    for n in po.notes {
+                        push_unique(&mut out.notes, n);
                     }
-                    out.answer.push_str(po.answer.trim());
-                }
-                for h in po.hits {
-                    if seen.insert(octos_research::urls::dedup_key(&h.url)) {
-                        out.hits.push(h);
+                    if !po.answer.trim().is_empty() {
+                        if !out.answer.is_empty() {
+                            out.answer.push_str("\n\n");
+                        }
+                        out.answer.push_str(po.answer.trim());
+                    }
+                    for h in po.hits {
+                        if seen.insert(octos_research::urls::dedup_key(&h.url)) {
+                            out.hits.push(h);
+                        }
                     }
                 }
             }
@@ -599,6 +652,11 @@ async fn run_parallel(
                 }
                 out.errors.push(format!("{}: {e}", p.id()));
             }
+        }
+        if let Some((count, news)) = stop
+            && has_enough_hits(&out.hits, count, news)
+        {
+            break;
         }
     }
 }
@@ -1532,5 +1590,150 @@ mod tests {
             assert!(!ar.tried.iter().any(|p| p == "searxng" || p == "metasearch"));
         }
         set_agent_reach_cooldown(Duration::from_secs(0));
+    }
+
+    fn mock_hits(prefix: &str, n: usize) -> Vec<SearchHit> {
+        (0..n)
+            .map(|i| SearchHit {
+                url: format!("https://example.com/{prefix}/{i}"),
+                title: format!("{prefix} {i}"),
+                provider: "searxng".to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn boxed<F>(
+        f: F,
+    ) -> futures::future::BoxFuture<'static, (Provider, std::result::Result<ProviderOut, String>)>
+    where
+        F: std::future::Future<Output = (Provider, std::result::Result<ProviderOut, String>)>
+            + Send
+            + 'static,
+    {
+        Box::pin(f)
+    }
+
+    #[tokio::test]
+    async fn filled_batch_cancels_slow_stragglers_once_count_is_met() {
+        struct DropProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dropped.clone();
+        let slow = async move {
+            let _probe = DropProbe(flag);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            (
+                Provider::Metasearch,
+                Ok(ProviderOut {
+                    hits: mock_hits("meta", 5),
+                    ..Default::default()
+                }),
+            )
+        };
+        let fast = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            (
+                Provider::Searxng,
+                Ok(ProviderOut {
+                    hits: mock_hits("sx", 5),
+                    ..Default::default()
+                }),
+            )
+        };
+
+        let mut out = RoundOut::default();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_finished(vec![boxed(slow), boxed(fast)], Some((5, false)), &mut out),
+        )
+        .await
+        .expect("batch must not wait for the 30s straggler once 5 hits arrive");
+
+        assert_eq!(out.hits.len(), 5);
+        assert_eq!(out.providers, vec!["searxng"]);
+        assert_eq!(out.errors.len(), 0);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn partial_batch_keeps_awaiting_and_unlimited_waits_for_all() {
+        let fast = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            (
+                Provider::Searxng,
+                Ok(ProviderOut {
+                    hits: mock_hits("sx", 2),
+                    ..Default::default()
+                }),
+            )
+        };
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (
+                Provider::Metasearch,
+                Ok(ProviderOut {
+                    hits: mock_hits("meta", 3),
+                    ..Default::default()
+                }),
+            )
+        };
+
+        let mut partial = RoundOut::default();
+        collect_finished(
+            vec![boxed(fast), boxed(slow)],
+            Some((5, false)),
+            &mut partial,
+        )
+        .await;
+        assert_eq!(partial.hits.len(), 5);
+        assert_eq!(partial.providers.len(), 2);
+
+        let fast_again = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            (
+                Provider::Searxng,
+                Ok(ProviderOut {
+                    hits: mock_hits("sx2", 5),
+                    ..Default::default()
+                }),
+            )
+        };
+        let slow_again = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (
+                Provider::Metasearch,
+                Ok(ProviderOut {
+                    hits: mock_hits("meta2", 3),
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut all = RoundOut::default();
+        collect_finished(vec![boxed(fast_again), boxed(slow_again)], None, &mut all).await;
+        assert_eq!(all.hits.len(), 8);
+        assert_eq!(all.providers.len(), 2);
+    }
+
+    #[test]
+    fn enough_hits_requires_non_reference_results_for_general_queries() {
+        let mut reference: Vec<SearchHit> = mock_hits("ref", 5)
+            .into_iter()
+            .map(|mut h| {
+                h.provider = octos_research::metasearch::PROVIDER_ID.to_string();
+                h.engines = vec!["wikipedia".to_string()];
+                h
+            })
+            .collect();
+        assert!(!has_enough_hits(&reference, 5, false));
+        assert!(has_enough_hits(&reference, 5, true));
+        reference.push(mock_hits("web", 1).pop().unwrap());
+        assert!(has_enough_hits(&reference, 5, false));
+        assert!(!has_enough_hits(&mock_hits("few", 4), 5, true));
     }
 }
